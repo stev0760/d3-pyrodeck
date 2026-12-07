@@ -10,6 +10,9 @@ import type {
 } from "../launcher/PlaylistManager.js";
 import { MAX_HOLD_SECONDS } from "../launcher/PlaylistManager.js";
 import { findIncompatibleEntries } from "../gamefiles/playlistCompat.js";
+import { readMissionLevels } from "../gamefiles/Mn3Scanner.js";
+import { levelCountOf, sanitizeEntryLevels } from "../launcher/entryLevels.js";
+import { pyrodeckConfig } from "./pyrodeck-config.js";
 import { playlistMissionsChanged } from "../gamefiles/missionHosting.js";
 import { resolveRotationProfile, serverPlaylistProfile } from "./rotation-profile.js";
 import { hostPlaylistDownloads, playlistRunners } from "./mission-host.js";
@@ -129,8 +132,11 @@ function toMode(raw: unknown): PlaylistMode | undefined {
     : undefined;
 }
 
-/** Coerce one untrusted entry into a well-formed PlaylistEntry, or drop it. */
-function toEntry(raw: unknown): PlaylistEntry | null {
+/**
+ * Coerce one untrusted entry into a well-formed PlaylistEntry, or drop it. Its levels are whole numbers from 1, the
+ * last not before the first (sanitizeEntryLevels); a level that is not one is dropped.
+ */
+export function toEntry(raw: unknown): PlaylistEntry | null {
   if (!raw || typeof raw !== "object") return null;
   const e = raw as Record<string, unknown>;
   if (typeof e.label !== "string" || typeof e.missionName !== "string") return null;
@@ -140,9 +146,7 @@ function toEntry(raw: unknown): PlaylistEntry | null {
     label: e.label,
     missionName: e.missionName,
   };
-  if (typeof e.startingLevel === "number" && Number.isFinite(e.startingLevel)) {
-    entry.startingLevel = e.startingLevel;
-  }
+  Object.assign(entry, sanitizeEntryLevels({ startingLevel: e.startingLevel, endLevel: e.endLevel }));
   if (typeof e.weight === "number" && Number.isFinite(e.weight)) {
     entry.weight = e.weight;
   }
@@ -188,6 +192,31 @@ function sanitizePlaylistUpdate(
   return updates;
 }
 
+/**
+ * Keep each entry's levels within its mission's level count where the mission can be read in `gamePath`'s missions
+ * directory. Entries without levels, and missions that cannot be read, are left as they are.
+ */
+export async function clampEntriesToMissions<T extends Omit<PlaylistEntry, "id">>(
+  entries: T[],
+  gamePath: string | null | undefined,
+): Promise<T[]> {
+  if (!gamePath) return entries;
+  return Promise.all(
+    entries.map(async (e) => {
+      if (e.startingLevel === undefined && e.endLevel === undefined) return e;
+      const count = levelCountOf(await readMissionLevels(gamePath, e.missionName).catch(() => null));
+      if (count === null) return e;
+      const { startingLevel: _start, endLevel: _end, ...rest } = e;
+      return { ...rest, ...sanitizeEntryLevels(e, count) } as T;
+    }),
+  );
+}
+
+/** The game directory whose missions a saved playlist's levels are checked against: the profile last launched's. */
+async function playlistGamePath(): Promise<string | null> {
+  return (await resolveRotationProfile())?.gamePath ?? pyrodeckConfig.get().gamePath ?? null;
+}
+
 /** Coerce untrusted create-entry input into the create() entry shape. */
 function toCreateEntries(raw: unknown): Omit<PlaylistEntry, "id">[] {
   if (!Array.isArray(raw)) return [];
@@ -222,7 +251,8 @@ export async function playlistRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const mode = toMode(body.mode) ?? "sequential";
-    return playlistManager.create(body.name.trim(), mode, toCreateEntries(body.entries));
+    const entries = await clampEntriesToMissions(toCreateEntries(body.entries), await playlistGamePath());
+    return playlistManager.create(body.name.trim(), mode, entries);
   });
 
   // Update a playlist (metadata + entries + voting config). Every server that
@@ -233,6 +263,7 @@ export async function playlistRoutes(app: FastifyInstance): Promise<void> {
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as Record<string, unknown>;
     const updates = sanitizePlaylistUpdate(body);
+    if (updates.entries) updates.entries = await clampEntriesToMissions(updates.entries, await playlistGamePath());
 
     try {
       const runners = await playlistRunners();

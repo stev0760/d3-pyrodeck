@@ -9,7 +9,7 @@ import {
   type StopReason,
 } from "../launcher/ProcessManager.js";
 import { resolveLogDir, buildLogFilename, prepareLogFile } from "../launcher/logPaths.js";
-import { parseDedicatedCfg, extractTelnetConfig } from "../launcher/ConfigGenerator.js";
+import { parseDedicatedCfg, extractTelnetConfig, getCfgValue } from "../launcher/ConfigGenerator.js";
 import { TelnetConnection } from "../connection/TelnetConnection.js";
 import type { ServerConnection } from "../connection/ServerConnection.js";
 import { probeCapabilitiesDetailed } from "../session/probeCapabilities.js";
@@ -22,6 +22,7 @@ import type { ConsoleLink } from "../players/consoleLink.js";
 import type { PlaylistEntry, PlaylistManager } from "../launcher/PlaylistManager.js";
 import { RotationHealthMonitor } from "../launcher/RotationHealthMonitor.js";
 import { findIncompatibleEntries } from "../gamefiles/playlistCompat.js";
+import { readMissionLevels, type MissionLevels } from "../gamefiles/Mn3Scanner.js";
 import { buildPostStartCommands } from "../launcher/postStartSettings.js";
 import {
   consoleHostFor,
@@ -216,15 +217,53 @@ interface RotationTarget {
 }
 
 /**
+ * A vote prompt longer than this drops the running map's name from its "Stay on X" option ("4=Stay"), so the one line
+ * still fits D3's two-line chat window.
+ */
+const VOTE_PROMPT_MAX = 120;
+
+/**
  * Build a single-line vote prompt sized for D3's 2-line chat window.
- * Example: "Vote next mission (type 1-3): 1=Abend2  2=Stadium  3=BBQ"
+ * Example: "Vote next mission (type 1-3): 1=Abend2  2=Stadium  3=Stay on BBQ"
+ * `stayId`: the option that keeps the running entry, shown as "Stay on <label>".
  */
 // Labels and voters' names are the operator's and the players' text: every
 // line goes through sayToAll (no `%`, printable ASCII, no colon, which the
 // engine would read as a chat destination).
-function buildVotePromptLine(options: PlaylistEntry[]): string {
-  const parts = options.map((o, i) => `${i + 1}=${o.label}`).join("  ");
-  return sayToAll(`Vote next mission (type 1-${options.length}) - ${parts}`);
+export function buildVotePromptLine(options: PlaylistEntry[], stayId: string | null = null): string {
+  const line = (short: boolean) => {
+    const label = (o: PlaylistEntry) => (o.id !== stayId ? o.label : short ? "Stay" : `Stay on ${o.label}`);
+    const parts = options.map((o, i) => `${i + 1}=${label(o)}`).join("  ");
+    return `Vote next mission (type 1-${options.length}) - ${parts}`;
+  };
+  const full = line(false);
+  return sayToAll(full.length <= VOTE_PROMPT_MAX ? full : line(true));
+}
+
+/** A vote option as players read it: the running entry's is "Stay on <label>". */
+function optionLabel(option: PlaylistEntry, stay: boolean): string {
+  return stay ? `Stay on ${option.label}` : option.label;
+}
+
+/**
+ * The first level of a playlist entry in the server's config (SetLevel=): its startingLevel, else level 1. A config
+ * without SetLevel already starts at level 1 and is left as it is; one left at another level by an earlier entry is
+ * set back to 1, or the next mission would start there.
+ */
+async function writeEntryLevel(
+  profileManager: ServerProfileManager,
+  gamePath: string,
+  configFile: string,
+  entry: PlaylistEntry,
+): Promise<void> {
+  if (entry.startingLevel !== undefined) {
+    await profileManager.ensureConfigReference(configFile, "SetLevel", String(entry.startingLevel));
+    return;
+  }
+  const current = getCfgValue(parseDedicatedCfg(await fs.readFile(path.join(gamePath, configFile), "utf-8")), "SetLevel");
+  if (current !== undefined && current.trim() !== "1") {
+    await profileManager.ensureConfigReference(configFile, "SetLevel", "1");
+  }
 }
 
 /** Remove a log file Pyrodeck created for a launch that went to another file, if nothing was written to it. */
@@ -395,6 +434,8 @@ export class ServerInstance {
     this.profileAutomation.listen(this.events);
     this.process.on("exit", () => this.profileAutomation.serverDown());
 
+    // The playlist reads its missions' level lists from this server's game directory.
+    this.playlist.missionLevelsFn = (missionName) => this.missionLevels(missionName);
     this.playlistRestored = this.playlist.restoreState().catch(() => {});
 
     this.playlist.on("timerUpdate", (gameEndAt: number | null) => {
@@ -417,48 +458,57 @@ export class ServerInstance {
       if (info) this.broadcast("serverinfo", info as unknown as Record<string, unknown>);
     });
 
-    this.playlist.on("voteAnnounce", (options: PlaylistEntry[], timeoutMs: number) => {
+    this.playlist.on("voteAnnounce", (options: PlaylistEntry[], timeoutMs: number, stayId: string | null = null) => {
       this.broadcast("playlist_vote_announce", {
-        options: options.map((o, i) => ({ index: i + 1, id: o.id, label: o.label, missionName: o.missionName })),
+        options: options.map((o, i) => ({
+          index: i + 1,
+          id: o.id,
+          label: o.label,
+          missionName: o.missionName,
+          stay: o.id === stayId,
+        })),
         timeoutMs,
         deadline: Date.now() + timeoutMs,
       });
 
       if (options.length > 0 && this.playlist.sendCommandFn) {
-        this.playlist.sendCommandFn(buildVotePromptLine(options)).catch(() => {});
+        this.playlist.sendCommandFn(buildVotePromptLine(options, stayId)).catch(() => {});
       }
     });
 
     // Periodic reminder — D3 chat clips to the last ~2 lines, so we re-send the
     // prompt every 10s while the vote is open so late joiners and busy players
     // still see it.
-    this.playlist.on("voteReminder", (options: PlaylistEntry[]) => {
+    this.playlist.on("voteReminder", (options: PlaylistEntry[], _deadline: number | null, stayId: string | null = null) => {
       if (options.length > 0 && this.playlist.sendCommandFn) {
-        this.playlist.sendCommandFn(buildVotePromptLine(options)).catch(() => {});
+        this.playlist.sendCommandFn(buildVotePromptLine(options, stayId)).catch(() => {});
       }
     });
 
     // Acknowledge votes in chat so players know their vote registered.
     this.playlist.on(
       "voteReceived",
-      (payload: { playerName: string; option: PlaylistEntry; changed: boolean; voterCount: number }) => {
+      (payload: { playerName: string; option: PlaylistEntry; changed: boolean; voterCount: number; stay?: boolean }) => {
         if (!this.playlist.sendCommandFn) return;
         const verb = payload.changed ? "changed vote to" : "voted for";
         this.playlist.sendCommandFn(
-          sayToAll(`[Vote ${payload.voterCount}] ${chatName(payload.playerName)} ${verb} ${payload.option.label}`),
+          sayToAll(
+            `[Vote ${payload.voterCount}] ${chatName(payload.playerName)} ${verb} ${optionLabel(payload.option, payload.stay === true)}`,
+          ),
         ).catch(() => {});
       },
     );
 
-    this.playlist.on("voteResult", (winner: PlaylistEntry, counts: number[]) => {
+    this.playlist.on("voteResult", (winner: PlaylistEntry, counts: number[], stay = false) => {
       this.broadcast("playlist_vote_result", {
-        winner: { id: winner.id, label: winner.label, missionName: winner.missionName },
+        winner: { id: winner.id, label: winner.label, missionName: winner.missionName, stay },
         counts,
       });
 
       // Announce winner in-game
       if (this.playlist.sendCommandFn) {
-        this.playlist.sendCommandFn(sayToAll(`Vote closed. Next mission is ${winner.label}`))
+        this.playlist
+          .sendCommandFn(sayToAll(stay ? `Vote closed. Staying on ${winner.label}` : `Vote closed. Next mission is ${winner.label}`))
           .catch(() => {});
       }
     });
@@ -735,13 +785,7 @@ export class ServerInstance {
             "MissionName",
             initialEntry.missionName,
           );
-          if (initialEntry.startingLevel !== undefined) {
-            await profileManager.ensureConfigReference(
-              configFile,
-              "SetLevel",
-              String(initialEntry.startingLevel),
-            );
-          }
+          await writeEntryLevel(profileManager, gamePath, configFile, initialEntry);
           console.log(
             `[Playlist] Pre-launch: wrote MissionName=${initialEntry.missionName} to ${configFile}`,
           );
@@ -847,6 +891,13 @@ export class ServerInstance {
     this.playlist.resumeRotation();
     await this.rotationRun;
     return true;
+  }
+
+  /** The levels of a mission in this server's game directory (the playlist's missionLevelsFn). */
+  private async missionLevels(missionName: string): Promise<MissionLevels | null> {
+    const target = await this.rotationTarget().catch(() => null);
+    const gamePath = target && !("skip" in target) ? target.gamePath : this.settings().gamePath;
+    return gamePath ? readMissionLevels(gamePath, missionName) : null;
   }
 
   /** Run autostart (once), after reattach() and resumeRotation(). */
@@ -1432,14 +1483,7 @@ export class ServerInstance {
         "MissionName",
         entry.missionName,
       );
-
-      if (entry.startingLevel !== undefined) {
-        await profileManager.ensureConfigReference(
-          activeProfile.configFile,
-          "SetLevel",
-          String(entry.startingLevel),
-        );
-      }
+      await writeEntryLevel(profileManager, gamePath, activeProfile.configFile, entry);
 
       // Restart the server with the updated config
       const cfgPath = path.join(gamePath, activeProfile.configFile);
@@ -1564,6 +1608,8 @@ export class ServerInstance {
     // the next "Opening level" line.
     if (state === "stopped" || state === "crashed") {
       this.playlist.clearCurrentLevel();
+    } else if (state === "starting") {
+      this.playlist.serverStarting();
     }
     // Read before the health check reacts below: once it gives up it is idle,
     // and the supervisor must still know the crash was the rotation's.

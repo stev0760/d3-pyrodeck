@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ServerInstance, type InstanceSettings } from "./ServerInstance.js";
+import { ServerInstance, buildVotePromptLine, type InstanceSettings } from "./ServerInstance.js";
 import { NO_PROFILE_ID, ServerEvents } from "../events/ServerEvents.js";
 import { SessionManager } from "../session/SessionManager.js";
 import { PlaylistManager } from "../launcher/PlaylistManager.js";
@@ -13,6 +13,8 @@ import type { AdoptTarget, LaunchConfig, ProcessState, ProcessStatus, StartReaso
 import { DEFAULT_SUPERVISOR_SETTINGS } from "../launcher/supervisorSettings.js";
 import { RUN_RECORD_FILE, type ProcessFacts, type RunRecord } from "../launcher/runRecord.js";
 import { sayToAll } from "../players/playerActions.js";
+import { buildMissionFile, FURY_LEVELS } from "../gamefiles/testing/missionFile.js";
+import type { PlaylistEntry } from "../launcher/PlaylistManager.js";
 
 // A queued state write may still land while the temp directory is being removed (ENOTEMPTY): retry.
 const RM_TEMP = { recursive: true, force: true, maxRetries: 10, retryDelay: 20 } as const;
@@ -784,6 +786,103 @@ describe("ServerInstance: playlist rotation", () => {
       "proc start playlist",
       "proc start playlist",
     ]);
+  });
+});
+
+describe("ServerInstance: playlist levels", () => {
+  async function cfgValue(h: Harness, key: string): Promise<string | undefined> {
+    const cfg = await fs.readFile(path.join(h.gamePath, "ctf.cfg"), "utf-8");
+    return new RegExp(`^${key}=(.*)$`, "m").exec(cfg)?.[1];
+  }
+
+  /** Fury's six levels in the game's missions directory, and a playlist of `entries` activated on the server. */
+  async function furyPlaylist(h: Harness, entries: Omit<PlaylistEntry, "id">[], holdSeconds = 0): Promise<void> {
+    await fs.writeFile(path.join(h.gamePath, "missions", "fury.mn3"), buildMissionFile("Fury", FURY_LEVELS));
+    const pl = await h.playlist.create("Fury", "sequential", entries);
+    await h.playlist.update(pl.id, { holdSeconds });
+    await h.playlist.activate(pl.id);
+  }
+
+  it("moves to the next entry in the same mission without a restart: $wait on, $warp, $wait off", async () => {
+    const h = await setUp();
+    h.game.humans = ["Pilot42"];
+    await furyPlaylist(
+      h,
+      [
+        { label: "Fury L1", missionName: "fury.mn3", startingLevel: 1, endLevel: 1 },
+        { label: "Fury L3", missionName: "fury.mn3", startingLevel: 3, endLevel: 3 },
+      ],
+      30,
+    );
+    await launchAndLogIn(h);
+    await h.playlist.levelsLoaded(); // read from this server's game directory
+    expect(await cfgValue(h, "SetLevel")).toBe("1");
+
+    h.game.process.print("Opening level 'TheCore.d3l'...\n");
+    h.game.process.print("Ending level.");
+    h.game.process.print("2026-12-07 20:00:00.000 DEBUG [1] [MultiSendLevelEnded@3587] Sending level ended!\n");
+    expect(h.playlist.getStatus()).toMatchObject({ status: "switching", switchEntry: { label: "Fury L3" } });
+    expect(h.broadcasts.at(-1)).toMatchObject({ type: "playlist_status", payload: { status: "switching" } });
+    h.game.process.print("Opening level 'HalfPipe.d3l'...\n");
+    await vi.advanceTimersByTimeAsync(3_000);
+    h.game.process.print("Ending level.\n");
+    h.game.process.print("Opening level 'InfernalBolt.d3l'...\n");
+
+    const expected = [
+      "console $wait on",
+      `console ${sayToAll("Changing to Fury L3. One more level load, stay connected.")}`,
+      "console $warp 3",
+      "console $wait off",
+    ];
+    expect(inOrder(h.timeline, expected)).toEqual(expected);
+    expect(h.playlist.getStatus()).toMatchObject({ status: "active", currentEntry: { label: "Fury L3" }, levelNumber: 3 });
+    expect(h.game.process.launches).toHaveLength(1);
+    expect(h.timeline).not.toContain("console quit");
+  });
+
+  it("sets SetLevel back to 1 for an entry without a first level, after an entry that had one", async () => {
+    const h = await setUp();
+    await fs.writeFile(path.join(h.gamePath, "ctf.cfg"), CFG.replace("MissionName=alpha.mn3", "MissionName=alpha.mn3\nSetLevel=3"));
+    await activatePlaylist(h, 0);
+    await launchAndLogIn(h);
+    expect(await cfgValue(h, "SetLevel")).toBe("1");
+  });
+
+  it("leaves a config without SetLevel alone for an entry without a first level", async () => {
+    const h = await setUp();
+    await activatePlaylist(h, 0);
+    await launchAndLogIn(h);
+    expect(await cfgValue(h, "SetLevel")).toBeUndefined();
+  });
+
+  it("says a vote for the running entry as Stay", async () => {
+    const h = await setUp();
+    await activatePlaylist(h, 0);
+    await launchAndLogIn(h);
+    const alpha = h.playlist.getActivePlaylist()!.entries[0];
+    h.playlist.emit("voteReceived", { playerName: "Pilot42", option: alpha, optionIndex: 1, changed: false, voterCount: 1, stay: true });
+    h.playlist.emit("voteResult", alpha, [0, 1], true);
+    await settle(() => h.game.sent.includes(sayToAll("Vote closed. Staying on Alpha")), "the result");
+    expect(h.game.sent).toContain(sayToAll("[Vote 1] Pilot42 voted for Stay on Alpha"));
+    expect(h.broadcasts.find((b) => b.type === "playlist_vote_result")?.payload).toMatchObject({ winner: { stay: true } });
+  });
+});
+
+describe("buildVotePromptLine", () => {
+  const entry = (id: string, label: string): PlaylistEntry => ({ id, label, missionName: `${id}.mn3` });
+
+  it("lists the options, the running entry as Stay on it", () => {
+    expect(buildVotePromptLine([entry("a", "Abend2"), entry("b", "Stadium"), entry("c", "BBQ")], "c")).toBe(
+      sayToAll("Vote next mission (type 1-3) - 1=Abend2  2=Stadium  3=Stay on BBQ"),
+    );
+    expect(buildVotePromptLine([entry("a", "Abend2")])).toBe(sayToAll("Vote next mission (type 1-1) - 1=Abend2"));
+  });
+
+  it("drops the running map's name when the line would not fit the chat window", () => {
+    const long = (id: string) => entry(id, `A Rather Long Mission Name ${id}`);
+    const line = buildVotePromptLine([long("a"), long("b"), long("c")], "c");
+    expect(line.endsWith("3=Stay")).toBe(true);
+    expect(line.length).toBeLessThanOrEqual("say ".length + 120);
   });
 });
 
