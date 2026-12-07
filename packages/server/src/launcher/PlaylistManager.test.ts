@@ -1442,14 +1442,14 @@ describe("PlaylistManager — the next entry in the same mission", () => {
     expect(r.mgr.getStatus()).toMatchObject({ status: "switching", switchEntry: { label: "Fury L3" } });
     expect(statuses).toEqual(["switching"]);
     r.open("HalfPipe.d3l");
-    await vi.advanceTimersByTimeAsync(2_999);
-    expect(r.sent).toEqual([]);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(r.sent).toEqual([
-      "$wait on",
-      sayToAll("Changing to Fury L3. One more level load, stay connected."),
-      "$warp 3",
-    ]);
+    // Held at once; the warp waits for the human, who is still on the score screen or loading.
+    expect(r.sent).toEqual(["$wait on", sayToAll("Changing to Fury L3. One more level load, stay connected.")]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.sent.filter((c) => c.startsWith("$warp"))).toEqual([]);
+    expect(r.sent.filter((c) => c === "$players").length).toBeGreaterThan(5);
+    r.listed = ["Pilot42"]; // back in the level
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(r.sent.at(-1)).toBe("$warp 3");
 
     r.end(); // the warp ends the level
     expect(r.mgr.getStatus().status).toBe("switching");
@@ -1467,6 +1467,31 @@ describe("PlaylistManager — the next entry in the same mission", () => {
     // Its level ends: the next entry is in another mission, so the hold and the restart.
     r.end();
     expect(r.mgr.getStatus()).toMatchObject({ status: "holding", holdEntry: { label: "Pillars" } });
+  });
+
+  it("with nobody on, the warp goes once the level has settled", async () => {
+    const r = await levelsRig([furyLevel("Fury L1", 1), furyLevel("Fury L3", 3)]);
+    r.open("TheCore.d3l");
+    r.end();
+    r.open("HalfPipe.d3l");
+    expect(r.sent).toEqual(["$wait on", sayToAll("Changing to Fury L3. One more level load, stay connected.")]);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(r.sent.at(-1)).toBe("$warp 3");
+    expect(r.sent).not.toContain("$players");
+  });
+
+  it("someone who never comes back: the warp goes after the players' wait", async () => {
+    const r = await levelsRig([furyLevel("Fury L1", 1), furyLevel("Fury L3", 3)], { humans: ["Pilot42", "Gold-5 Leader"] });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    r.open("TheCore.d3l");
+    r.end();
+    r.open("HalfPipe.d3l");
+    r.listed = ["Pilot42"]; // one of two back
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(r.sent.filter((c) => c.startsWith("$warp"))).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(r.sent.at(-1)).toBe("$warp 3");
+    expect(warn.mock.calls[0][0]).toContain("1 of 2 players back");
   });
 
   it("nothing to warp when the level the server loads next is the entry's first", async () => {

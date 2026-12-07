@@ -148,11 +148,16 @@ const HOLD_COUNTDOWN_POLL_MS = 5_000;
 const PLAYERS_COMMAND = "$players";
 
 // A move to another level of the same mission (switching): the level the server loads after the entry's end opens,
-// then, unless it is the next entry's first level, the players are held (`$wait on`) and the server is sent there
-// (`$warp n`) HOLD_LEVEL_SETTLE_MS later; they are let go (`$wait off`) when that level opens. The waits give up:
-// no level after SWITCH_LEVEL_WAIT_MS (the warp is sent anyway), no target level after SWITCH_TARGET_WAIT_MS (the
-// players are let go and the entry counts as running).
+// then, unless it is the next entry's first level, the players are held there (`$wait on`) until every human who was
+// on at the entry's end is back in that level, and only then is the server sent on (`$warp n`); they are let go
+// (`$wait off`) when the target level opens. The warp ends the level, and a level end while a client is still on the
+// score screen or loading makes the server drop that client ("Server changed levels", MultiSendConnectBail): a
+// client takes ~25 s to be back. With nobody on, the warp goes HOLD_LEVEL_SETTLE_MS after the level opens. The waits
+// give up: no level after SWITCH_LEVEL_WAIT_MS (the warp is sent anyway), not everyone back after
+// SWITCH_PLAYERS_WAIT_MS (the warp is sent), no target level after SWITCH_TARGET_WAIT_MS (the players are let go
+// and the entry counts as running).
 const SWITCH_LEVEL_WAIT_MS = 20_000;
+const SWITCH_PLAYERS_WAIT_MS = 45_000;
 const SWITCH_TARGET_WAIT_MS = 30_000;
 
 // A human the stock lines missed (a CTF reconnect prints no join line) must still be counted when the entry ends, or
@@ -350,6 +355,10 @@ export class PlaylistManager extends EventEmitter {
   private switchTarget = 1;
   private switchPhase: "level" | "warp" | "target" | null = null;
   private switchTimers: ReturnType<typeof setTimeout>[] = [];
+  // Humans on at the entry's end, and those `$players` has listed back in the level since (lower-case names).
+  private switchHumansExpected = 0;
+  private switchSeen = new Set<string>();
+  private switchPollTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** The poll of `$players` while the roster reads nobody on (ROSTER_POLL_MS); runs while a playlist is active. */
   private rosterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1219,6 +1228,8 @@ export class PlaylistManager extends EventEmitter {
     this.switchEntry = next;
     this.switchTarget = firstLevelOf(next, this.levelCountFor(next.missionName));
     this.switchPhase = "level";
+    this.switchHumansExpected = this.humansFn?.() ?? 0;
+    this.switchSeen.clear();
     this.switchTimers.push(setTimeout(() => this.onSwitchLevelTimeout(), SWITCH_LEVEL_WAIT_MS));
     console.log(`[Playlist] Next: "${next.label}", level ${this.switchTarget} of the running mission; no restart`);
     this.saveState().catch(() => {});
@@ -1241,8 +1252,70 @@ export class PlaylistManager extends EventEmitter {
       return true;
     }
     this.switchPhase = "warp";
-    this.switchTimers.push(setTimeout(() => this.switchWarp(), HOLD_LEVEL_SETTLE_MS));
+    this.holdSwitchLevel();
     return false;
+  }
+
+  /** The level after the entry's end is up: hold everyone in it, and send the server on once the humans are back. */
+  private holdSwitchLevel(): void {
+    const entry = this.switchEntry;
+    if (this.status !== "switching" || !entry) return;
+    this.holdForSwitch(entry);
+    if (this.switchHumansExpected === 0) {
+      this.switchTimers.push(setTimeout(() => this.switchWarp(), HOLD_LEVEL_SETTLE_MS));
+      return;
+    }
+    this.switchTimers.push(setTimeout(() => this.onSwitchPlayersTimeout(), SWITCH_PLAYERS_WAIT_MS));
+    this.scheduleSwitchPoll();
+  }
+
+  /** `$wait on` and the reason, once per switch. */
+  private holdForSwitch(entry: PlaylistEntry): void {
+    if (this.waitSent) return;
+    this.sendCommandFn?.("$wait on").catch(() => {});
+    this.waitSent = true;
+    this.sendCommandFn?.(sayToAll(`Changing to ${entry.label}. One more level load, stay connected.`)).catch(() => {});
+  }
+
+  private scheduleSwitchPoll(): void {
+    if (this.switchPollTimer) clearTimeout(this.switchPollTimer);
+    this.switchPollTimer = setTimeout(() => {
+      this.switchPollTimer = null;
+      this.pollSwitchPlayers();
+    }, HOLD_PLAYERS_POLL_MS);
+  }
+
+  /** Read `$players` while the players are held for a switch: the warp waits for everyone to be back in the level. */
+  private pollSwitchPlayers(): void {
+    const entry = this.switchEntry;
+    if (this.status !== "switching" || this.switchPhase !== "warp" || !entry || !this.sendCommandFn) return;
+    const waiting = () => this.status === "switching" && this.switchEntry === entry && this.switchPhase === "warp";
+    this.sendCommandFn(PLAYERS_COMMAND)
+      .then((reply) => {
+        if (!waiting()) return;
+        const parsed = parsePlayers(reply);
+        const names = parsed ? humansIn(parsed).map((p) => p.name) : [];
+        if (names.length > 0) this.humansSeenFn?.(names);
+        for (const n of names) this.switchSeen.add(n.toLowerCase());
+        if (this.switchSeen.size >= this.switchHumansExpected) {
+          this.switchWarp();
+          return;
+        }
+        this.scheduleSwitchPoll();
+      })
+      .catch(() => {
+        if (waiting()) this.scheduleSwitchPoll();
+      });
+  }
+
+  /** Not everyone came back into the level in time: send the server on anyway. */
+  private onSwitchPlayersTimeout(): void {
+    if (this.status !== "switching" || this.switchPhase !== "warp") return;
+    console.warn(
+      `[Playlist] ${this.switchSeen.size} of ${this.switchHumansExpected} players back in the level after ` +
+        `${SWITCH_PLAYERS_WAIT_MS / 1000} s; sending $warp ${this.switchTarget}`,
+    );
+    this.switchWarp();
   }
 
   /** The level the server loads after the entry's end never opened: send the warp anyway. */
@@ -1257,14 +1330,9 @@ export class PlaylistManager extends EventEmitter {
     if (this.status !== "switching" || !this.switchEntry || this.switchPhase === "target") return;
     this.clearSwitchTimers();
     this.switchPhase = "target";
-    const send = (cmd: string) => {
-      this.sendCommandFn?.(cmd).catch(() => {});
-    };
-    send("$wait on");
-    this.waitSent = true;
-    send(sayToAll(`Changing to ${this.switchEntry.label}. One more level load, stay connected.`));
+    this.holdForSwitch(this.switchEntry);
     this.expectedLevel = this.switchTarget;
-    send(`$warp ${this.switchTarget}`);
+    this.sendCommandFn?.(`$warp ${this.switchTarget}`).catch(() => {});
     this.switchTimers.push(setTimeout(() => this.onSwitchTargetTimeout(), SWITCH_TARGET_WAIT_MS));
   }
 
@@ -1299,6 +1367,8 @@ export class PlaylistManager extends EventEmitter {
   private clearSwitchTimers(): void {
     for (const t of this.switchTimers) clearTimeout(t);
     this.switchTimers = [];
+    if (this.switchPollTimer) clearTimeout(this.switchPollTimer);
+    this.switchPollTimer = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -1581,7 +1651,7 @@ export class PlaylistManager extends EventEmitter {
       this.switchEntry = entry;
       this.switchTarget = firstLevelOf(entry, this.levelCountFor(entry.missionName));
       this.switchPhase = "warp";
-      this.waitSent = true; // the switch may have held the players
+      this.waitSent = false; // the players may be held or not: hold them again before the warp
       this.saveState().catch(() => {});
       this.emit("statusChanged");
       this.switchWarp();
