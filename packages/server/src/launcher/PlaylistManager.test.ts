@@ -758,7 +758,9 @@ describe("PlaylistManager — the hold before a restart", () => {
 
     await vi.advanceTimersByTimeAsync(20_000); // the client's score screen and level load
     mgr.onStdoutChunk("*Reaper[BOT] has joined the Anarchy\n");
-    expect(sent).toEqual(["$wait on"]); // a bot is not a player coming back
+    // A bot is not a player coming back; `$players` (answered with nothing here) is read meanwhile.
+    expect(sent.filter((c) => c !== "$players")).toEqual(["$wait on"]);
+    expect(sent.filter((c) => c === "$players").length).toBeGreaterThan(0);
     mgr.onStdoutChunk("*Bob has joined the Anarchy\n");
     expect(sent.some((c) => c.startsWith("say ") && c.includes("Mission B") && c.includes("30 seconds"))).toBe(true);
     expect(mgr.getStatus().holdEndsAt).not.toBeNull();
@@ -1263,7 +1265,7 @@ interface LevelsRig {
   rotated: PlaylistEntry[];
   /** Who `$players` lists. */
   listed: string[];
-  /** The roster (humansFn). */
+  /** The roster (humansFn), fed by humansSeenFn. */
   roster: Set<string>;
   open(file: string): void;
   end(): void;
@@ -1311,6 +1313,7 @@ async function levelsRig(
     return cmd === "$players" ? playersReply(rig.listed) : "";
   };
   mgr.humansFn = () => rig.roster.size;
+  mgr.humansSeenFn = (names) => names.forEach((n) => rig.roster.add(n));
   mgr.on("rotate", (e: PlaylistEntry) => rig.rotated.push(e));
   return rig;
 }
@@ -1653,6 +1656,103 @@ describe("PlaylistManager — Stay and late votes", () => {
     v.mgr.markRotationComplete();
     v.mgr.onStdoutChunk("*Pilot42 says: 1\n");
     expect(v.says()).toEqual([]);
+  });
+});
+
+describe("PlaylistManager — the hold reads `$players`", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function held(listed: string[]): Promise<LevelsRig> {
+    const r = await levelsRig(sampleEntries, { hold: 30, humans: ["Gold-5 Leader"] });
+    r.listed = listed;
+    r.missionOver();
+    r.open("a.d3l");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(r.sent).toEqual(["$wait on"]);
+    return r;
+  }
+
+  it("a human listed back in the level starts the countdown, with no join line (CTF)", async () => {
+    const r = await held(["Gold-5 Leader", "Reaper[BOT]"]);
+    const seen: string[][] = [];
+    r.mgr.humansSeenFn = (names) => seen.push(names);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(r.sent.slice(0, 2)).toEqual(["$wait on", "$players"]);
+    expect(r.says()[0]).toBe(sayToAll("Mission over. The server restarts in 30 seconds for Mission B."));
+    expect(seen).toEqual([["Gold-5 Leader"]]);
+    expect(r.mgr.getStatus().holdEndsAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission B"]);
+  });
+
+  it("bots listed are not humans back: the countdown waits for the cap", async () => {
+    const r = await held(["Reaper[BOT]"]);
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(r.says()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(r.says()[0]).toContain("30 seconds");
+  });
+
+  it("a human first listed during the countdown gets the opening lines; one already seen does not", async () => {
+    const r = await held([]);
+    r.mgr.onStdoutChunk("*Gold-5 Leader has joined the Anarchy\n"); // Anarchy: the join line starts it
+    expect(r.says()).toHaveLength(2);
+    r.listed = ["Gold-5 Leader"];
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(r.says()).toHaveLength(2);
+    r.listed = ["Gold-5 Leader", "Pilot42"];
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(r.says().filter((c) => c.includes("Mission over."))).toEqual([
+      sayToAll("Mission over. The server restarts in 30 seconds for Mission B."),
+      sayToAll("Mission over. The server restarts in 22 seconds for Mission B."), // the poll 8 s in
+    ]);
+    expect(r.says().filter((c) => c.includes("To play on"))).toHaveLength(2);
+  });
+
+  it("stops reading `$players` when the hold ends", async () => {
+    const r = await held(["Gold-5 Leader"]);
+    await vi.advanceTimersByTimeAsync(3_000 + 30_000);
+    const polls = r.sent.filter((c) => c === "$players").length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(r.sent.filter((c) => c === "$players").length).toBe(polls);
+  });
+});
+
+describe("PlaylistManager — the roster poll", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("while nobody is counted near the entry's end, `$players` finds a human the join lines missed, and the hold runs", async () => {
+    const r = await levelsRig(sampleEntries, { hold: 30 });
+    r.listed = ["Pilot42"]; // reconnected on CTF: no join line
+    r.mgr.parseAndAnchorFromNetgameinfo("Time Left: 2:30\nTime Limit: 5 minutes\nGoal: 20 points\n");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(r.sent).toContain("$players");
+    expect([...r.roster]).toEqual(["Pilot42"]);
+    r.missionOver();
+    expect(r.mgr.getStatus().status).toBe("holding");
+  });
+
+  it("is not read while a human is counted, with no hold, or long before a timed level ends", async () => {
+    const counted = await levelsRig(sampleEntries, { hold: 30, humans: ["Pilot42"] });
+    const noHold = await levelsRig(sampleEntries, { hold: 0 });
+    const early = await levelsRig(sampleEntries, { hold: 30 });
+    early.mgr.parseAndAnchorFromNetgameinfo("Time Left: 9:00\nTime Limit: 10 minutes\nGoal: 20 points\n");
+    await vi.advanceTimersByTimeAsync(60_000);
+    for (const r of [counted, noHold, early]) expect(r.sent).not.toContain("$players");
   });
 });
 

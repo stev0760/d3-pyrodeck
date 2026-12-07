@@ -236,6 +236,23 @@ export class Supervisor {
   }
 
   /**
+   * Humans a `$players` reply listed (the playlist's polls). They are on, whatever the stock lines said: CTF prints
+   * no join line when a client re-enters a level or reconnects. Adds only: a player still loading a level is not
+   * listed, so a reply does not say who has left. Before the roster is first read, a reply that lists nobody leaves
+   * it unknown.
+   */
+  noteListedHumans(names: string[]): void {
+    const humans = names.filter((n) => !isBotName(n));
+    if (humans.length === 0) return;
+    if (!this.humans) {
+      if (!this.running) return;
+      this.humans = new Set();
+    }
+    for (const n of humans) this.humans.add(n);
+    this.emptySince = null;
+  }
+
+  /**
    * Stop relaunching on another part's verdict (autostart's crash-loop
    * guard, Autostart.ts): drop a pending relaunch and show the reason as the
    * supervisor's own give-up, which the next deliberate launch clears.

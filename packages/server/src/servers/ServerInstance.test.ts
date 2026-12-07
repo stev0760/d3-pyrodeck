@@ -855,6 +855,40 @@ describe("ServerInstance: playlist levels", () => {
     expect(await cfgValue(h, "SetLevel")).toBeUndefined();
   });
 
+  it("a CTF hold: the countdown starts once $players lists the human back in the level, with no join line", async () => {
+    const h = await setUp();
+    h.game.humans = ["Pilot42"];
+    await activatePlaylist(h, 10);
+    await launchAndLogIn(h);
+    await settle(() => h.server.supervisor.humansOnline() === 1, "the roster");
+
+    missionOver(h);
+    h.game.process.print("Opening level 'alpha.d3l'...\n");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.game.sent).toContain("$wait on");
+    expect(h.game.sent).not.toContain(sayToAll("Mission over. The server restarts in 10 seconds for Beta."));
+    await vi.advanceTimersByTimeAsync(3_000);
+    await settle(
+      () => h.game.sent.includes(sayToAll("Mission over. The server restarts in 10 seconds for Beta.")),
+      "the countdown from $players",
+    );
+  });
+
+  it("a human the join lines missed (a CTF reconnect) is found by $players before the entry ends, so the hold runs", async () => {
+    const h = await setUp();
+    h.server.supervisor.applySettings({ ...DEFAULT_SUPERVISOR_SETTINGS, hangCheck: false });
+    await activatePlaylist(h, 10);
+    await launchAndLogIn(h);
+    await settle(() => h.server.supervisor.humansOnline() === 0, "the empty roster");
+    h.game.humans = ["Pilot42"]; // back, and no line said so
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle(() => h.server.supervisor.humansOnline() === 1, "the roster from $players");
+    missionOver(h);
+
+    expect(h.playlist.getStatus().status).toBe("holding");
+  });
+
   it("says a vote for the running entry as Stay", async () => {
     const h = await setUp();
     await activatePlaylist(h, 0);

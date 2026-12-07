@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { sayToAll } from "../players/playerActions.js";
 import { isBotName, parseConsoleLine } from "../events/consoleLines.js";
+import { humansIn, parsePlayers } from "../parser/parsers/players.js";
 import type { PlaylistHostingReport } from "../gamefiles/missionHosting.js";
 import type { MissionLevels } from "../gamefiles/Mn3Scanner.js";
 import { firstLevelOf, lastLevelOf, levelCountOf } from "./entryLevels.js";
@@ -139,6 +140,13 @@ const HOLD_PLAYERS_WAIT_MS = 45_000;
 const HOLD_REPEAT_MIN_S = 8;
 // Countdown lines in chat during the hold, in seconds before the restart (the first line opens the hold).
 const HOLD_ANNOUNCE_S = [20, 10, 5];
+// Who is in the level during the hold, from `$players` (it lists the players in the level, not those still loading):
+// CTF prints no join line when a client re-enters a level or reconnects, so its join lines cannot be waited for.
+// Polled this often while waiting for a human to be back, and while counting down (for late arrivals).
+const HOLD_PLAYERS_POLL_MS = 3_000;
+const HOLD_COUNTDOWN_POLL_MS = 5_000;
+const PLAYERS_COMMAND = "$players";
+
 // A move to another level of the same mission (switching): the level the server loads after the entry's end opens,
 // then, unless it is the next entry's first level, the players are held (`$wait on`) and the server is sent there
 // (`$warp n`) HOLD_LEVEL_SETTLE_MS later; they are let go (`$wait off`) when that level opens. The waits give up:
@@ -146,6 +154,12 @@ const HOLD_ANNOUNCE_S = [20, 10, 5];
 // players are let go and the entry counts as running).
 const SWITCH_LEVEL_WAIT_MS = 20_000;
 const SWITCH_TARGET_WAIT_MS = 30_000;
+
+// A human the stock lines missed (a CTF reconnect prints no join line) must still be counted when the entry ends, or
+// no hold warns them before the restart. While the roster reads nobody on, a playlist with a hold reads `$players`
+// this often on the entry's last level, and only in the last ROSTER_POLL_WINDOW_MS of a timed level.
+const ROSTER_POLL_MS = 60_000;
+const ROSTER_POLL_WINDOW_MS = 180_000;
 
 // A number typed in chat after the vote closed gets one reply per player and vote, and no more than one reply in this
 // time, so a flood of digits cannot flood the chat.
@@ -197,6 +211,9 @@ export class PlaylistManager extends EventEmitter {
    * the entry's first level, and an entry without an endLevel ends at "Mission over.".
    */
   missionLevelsFn: ((missionName: string) => Promise<MissionLevels | null>) | null = null;
+
+  /** Humans a `$players` reply listed (the hold's poll, the roster poll): the server instance's roster counts them. */
+  humansSeenFn: ((names: string[]) => void) | null = null;
 
   private status: PlaylistStatus = "inactive";
   private activePlaylist: Playlist | null = null;
@@ -278,6 +295,10 @@ export class PlaylistManager extends EventEmitter {
   private holdAwaitingPlayers = false;
   private holdTimers: ReturnType<typeof setTimeout>[] = [];
   private waitSent = false;
+  /** The hold's `$players` poll (one timer at a time). */
+  private holdPollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Humans seen back in the level during the hold (join lines, `$players`), by lower-case name. */
+  private holdSeen = new Set<string>();
   /** The hold's opening line: "Mission over." when the mission ended, "Level over." when only the entry did. */
   private holdAfterMissionEnd = true;
 
@@ -329,6 +350,9 @@ export class PlaylistManager extends EventEmitter {
   private switchTarget = 1;
   private switchPhase: "level" | "warp" | "target" | null = null;
   private switchTimers: ReturnType<typeof setTimeout>[] = [];
+
+  /** The poll of `$players` while the roster reads nobody on (ROSTER_POLL_MS); runs while a playlist is active. */
+  private rosterTimer: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * The result of the last vote, until the entry it chose runs: a number typed in chat after the vote closed is
@@ -503,6 +527,7 @@ export class PlaylistManager extends EventEmitter {
 
     // Cancel any pending timers from a previous activation
     this.clearTimers();
+    this.scheduleRosterPoll();
 
     // Query current game state once to anchor the timer (if server is running)
     // and cache the time limit for subsequent local re-anchoring.
@@ -529,6 +554,7 @@ export class PlaylistManager extends EventEmitter {
     this.pausedReason = null;
     this.pausedAt = null;
     this.clearTimers();
+    this.stopRosterPoll();
     this.gameEndAt = null;
     this.emitTimerUpdate();
     this.saveState().catch(() => {});
@@ -1304,6 +1330,7 @@ export class PlaylistManager extends EventEmitter {
     this.holdSecondsLeft = seconds;
     this.holdEndsAt = null;
     this.holdAwaitingLevel = true;
+    this.holdSeen.clear();
     this.holdTimers.push(setTimeout(() => this.beginHoldFreeze(), HOLD_LEVEL_WAIT_MS));
     console.log(
       `[Playlist] ${this.holdAfterMissionEnd ? "Mission" : "Entry"} over: holding ${seconds}s before the restart into "${entry.label}"`,
@@ -1329,6 +1356,7 @@ export class PlaylistManager extends EventEmitter {
     this.sendCommandFn?.("$wait on").catch(() => {});
     this.waitSent = true;
     this.holdTimers.push(setTimeout(() => this.onHoldPlayersTimeout(), HOLD_PLAYERS_WAIT_MS));
+    this.scheduleHoldPoll(HOLD_PLAYERS_POLL_MS);
   }
 
   /** A console line during a hold: a human's join line means a client has finished loading the loop-back level. */
@@ -1337,14 +1365,59 @@ export class PlaylistManager extends EventEmitter {
     if (star < 0) return;
     const parsed = parseConsoleLine(trimmed.slice(star));
     if (parsed?.kind !== "join" || isBotName(parsed.name)) return;
+    this.humansBackInLevel([parsed.name]);
+  }
 
+  /**
+   * Humans are back in the level during the hold (a join line, or `$players`): the first starts the countdown; one
+   * not seen before while it runs missed its opening lines and gets them again.
+   */
+  private humansBackInLevel(names: string[]): void {
+    if (this.status !== "holding" || names.length === 0) return;
+    const fresh = names.filter((n) => !this.holdSeen.has(n.toLowerCase()));
+    for (const n of names) this.holdSeen.add(n.toLowerCase());
     if (this.holdAwaitingPlayers) {
       this.beginHoldCountdown();
-    } else if (this.holdEndsAt !== null && this.holdEntry) {
+    } else if (this.holdEndsAt !== null && this.holdEntry && fresh.length > 0) {
       // The countdown is running and this player missed its opening lines.
       const left = Math.round((this.holdEndsAt - Date.now()) / 1000);
       if (left >= HOLD_REPEAT_MIN_S) this.sayHoldOpening(left, this.holdEntry);
     }
+  }
+
+  /** Read `$players` during the hold (see HOLD_PLAYERS_POLL_MS). */
+  private scheduleHoldPoll(ms: number): void {
+    if (this.holdPollTimer) clearTimeout(this.holdPollTimer);
+    this.holdPollTimer = setTimeout(() => {
+      this.holdPollTimer = null;
+      this.pollHoldPlayers();
+    }, ms);
+  }
+
+  private pollHoldPlayers(): void {
+    const entry = this.holdEntry;
+    if (this.status !== "holding" || !entry || !this.sendCommandFn) return;
+    const again = () => {
+      if (this.status !== "holding" || this.holdEntry !== entry || this.holdAwaitingLevel) return;
+      this.scheduleHoldPoll(this.holdEndsAt === null ? HOLD_PLAYERS_POLL_MS : HOLD_COUNTDOWN_POLL_MS);
+    };
+    this.sendCommandFn(PLAYERS_COMMAND)
+      .then((reply) => {
+        if (this.status !== "holding" || this.holdEntry !== entry) return;
+        this.humansListed(reply);
+        again();
+      })
+      .catch(again);
+  }
+
+  /** A `$players` reply: the humans it lists count for the roster, and during a hold they are back in the level. */
+  private humansListed(reply: string): void {
+    const parsed = parsePlayers(reply);
+    if (!parsed) return;
+    const names = humansIn(parsed).map((p) => p.name);
+    if (names.length === 0) return;
+    this.humansSeenFn?.(names);
+    this.humansBackInLevel(names);
   }
 
   /** Nobody came back in time: count down for clients still loading, or restart at once if the server is empty. */
@@ -1400,6 +1473,9 @@ export class PlaylistManager extends EventEmitter {
   /** Clear the hold's timers and state; with `release`, let the players go again (`$wait off`). */
   private endHold(release: boolean): void {
     this.clearHoldTimers();
+    if (this.holdPollTimer) clearTimeout(this.holdPollTimer);
+    this.holdPollTimer = null;
+    this.holdSeen.clear();
     this.holdEntry = null;
     this.holdEndsAt = null;
     this.holdAwaitingLevel = false;
@@ -1703,6 +1779,35 @@ export class PlaylistManager extends EventEmitter {
   }
 
   // ---------------------------------------------------------------------------
+  // The roster poll (see ROSTER_POLL_MS)
+  // ---------------------------------------------------------------------------
+
+  private scheduleRosterPoll(): void {
+    this.stopRosterPoll();
+    if (!this.activePlaylist) return;
+    this.rosterTimer = setTimeout(() => {
+      this.rosterTimer = null;
+      if (this.rosterPollWanted()) this.sendCommandFn!(PLAYERS_COMMAND).then((r) => this.humansListed(r)).catch(() => {});
+      this.scheduleRosterPoll();
+    }, ROSTER_POLL_MS);
+    this.rosterTimer.unref?.();
+  }
+
+  private stopRosterPoll(): void {
+    if (this.rosterTimer) clearTimeout(this.rosterTimer);
+    this.rosterTimer = null;
+  }
+
+  /** The roster reads nobody on, near the end of an entry that would restart the server with a hold before it. */
+  private rosterPollWanted(): boolean {
+    if (!this.activePlaylist || !this.sendCommandFn || !this.humansFn) return false;
+    if (this.status !== "active" && this.status !== "voting") return false;
+    if (this.holdSecondsOf(this.activePlaylist) === 0 || this.humansFn() !== 0) return false;
+    if (!this.onEntryLastLevel()) return false;
+    return this.gameEndAt === null || this.gameEndAt - Date.now() <= ROSTER_POLL_WINDOW_MS;
+  }
+
+  // ---------------------------------------------------------------------------
   // Index advancement
   // ---------------------------------------------------------------------------
 
@@ -1920,6 +2025,7 @@ export class PlaylistManager extends EventEmitter {
             this.levelNumber = typeof level === "number" && Number.isInteger(level) && level >= 1 ? level : null;
           }
           this.lookUpAllLevels();
+          this.scheduleRosterPoll();
           if (state.paused) {
             this.status = "paused";
             this.pausedReason = state.paused.reason;

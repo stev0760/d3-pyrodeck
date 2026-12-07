@@ -568,8 +568,10 @@ export class ServerInstance {
       { ...options.supervisor, events: this.events },
     );
 
-    // A playlist holds the players before a restart only when one may be on (PlaylistManager.startHold).
+    // A playlist holds the players before a restart only when one may be on (PlaylistManager.startHold). The humans
+    // its `$players` reads list (the hold's poll, a CTF reconnect the stock lines missed) count in the roster.
     this.playlist.humansFn = () => this.supervisor.humansOnline();
+    this.playlist.humansSeenFn = (names) => this.supervisor.noteListedHumans(names);
 
     const autostartChoice =
       options.autostartChoice ??

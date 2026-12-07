@@ -311,4 +311,30 @@ describe("Supervisor", () => {
       expect(log).toContain("stop empty-restart");
     });
   });
+
+  describe("humans a `$players` reply lists", () => {
+    it("are counted on top of the join lines, bots never; a reply does not say who left", () => {
+      start();
+      events.emitEvent("player.joined", { profileId: "p1", name: "Pilot42" });
+      sup.noteListedHumans(["Gold-5 Leader", "Phantom[BOT]"]);
+      expect(sup.humansOnline()).toBe(2);
+      sup.noteListedHumans(["Gold-5 Leader"]);
+      expect(sup.humansOnline()).toBe(2);
+      events.emitEvent("player.left", { profileId: "p1", name: "Gold-5 Leader" });
+      expect(sup.humansOnline()).toBe(1);
+    });
+
+    it("make a roster not read yet known only when they list someone", () => {
+      events.emitEvent("server.adopted", { profileId: "p1", pid: 7, startedAt: new Date(0).toISOString() });
+      sup.noteListedHumans([]);
+      expect(sup.humansOnline()).toBeNull();
+      sup.noteListedHumans(["Gold-5 Leader"]);
+      expect(sup.humansOnline()).toBe(1);
+    });
+
+    it("are ignored with no server up", () => {
+      sup.noteListedHumans(["Gold-5 Leader"]);
+      expect(sup.humansOnline()).toBeNull();
+    });
+  });
 });
