@@ -12,6 +12,14 @@ import { readMsnUrls } from "./Mn3UrlRewriter.js";
  * Reference prototype: tools/mn3info.py in the engine fork (spec Addendum A).
  */
 
+/** One level of a mission, from the .msn's `LEVEL n` / `MINE file` lines. */
+export interface MissionLevel {
+  /** 1-based, as SetLevel= and `$warp` take it. */
+  number: number;
+  /** The level file (e.g. "TheCore.d3l"), as the server's "Opening level 'TheCore.d3l'..." line names it. */
+  file: string;
+}
+
 /** Per-mode compatibility: maxTeams is only meaningful when compatible. */
 export interface ModeSupport {
   compatible: boolean;
@@ -24,6 +32,8 @@ export interface Mn3Info {
   /** Display name from the .msn NAME line, or null if absent/unreadable. */
   name: string | null;
   numLevels: number | null;
+  /** The levels the .msn lists, by number (empty when unreadable). */
+  levels: MissionLevel[];
   /** Raw comma-separated KEYWORDS value ("" when the line is absent). */
   keywords: string;
   multi: boolean;
@@ -154,6 +164,7 @@ export async function parseMn3(filePath: string): Promise<Mn3Info> {
         file,
         name: null,
         numLevels: null,
+        levels: [],
         keywords: "",
         multi: false,
         urls: [],
@@ -166,6 +177,9 @@ export async function parseMn3(filePath: string): Promise<Mn3Info> {
     let numLevels: number | null = null;
     let keywords = "";
     let multi = false;
+    // LEVEL n opens a level's block; the MINE line after it names the level's file (Mission.cpp LoadMission).
+    let level = 0;
+    const files = new Map<number, string>();
     for (const line of text.split(/\r?\n/)) {
       const trimmed = line.trim();
       const match = /^(\S+)\s*(.*)$/.exec(trimmed);
@@ -178,12 +192,21 @@ export async function parseMn3(filePath: string): Promise<Mn3Info> {
         if (!Number.isNaN(n)) numLevels = n;
       } else if (token === "KEYWORDS") keywords = operand;
       else if (token === "MULTI") multi = true;
+      else if (token === "LEVEL") {
+        const n = parseInt(operand, 10);
+        level = Number.isInteger(n) && n > 0 ? n : 0;
+      } else if (token === "MINE" && level > 0 && operand) files.set(level, operand);
     }
+    const levels = [...files.entries()]
+      .filter(([n]) => numLevels === null || n <= numLevels)
+      .sort(([a], [b]) => a - b)
+      .map(([number, file]) => ({ number, file }));
 
     return {
       file,
       name,
       numLevels,
+      levels,
       keywords,
       multi,
       urls: readMsnUrls(text),
@@ -194,6 +217,7 @@ export async function parseMn3(filePath: string): Promise<Mn3Info> {
       file,
       name: null,
       numLevels: null,
+      levels: [],
       keywords: "",
       multi: false,
       urls: [],
@@ -223,6 +247,7 @@ export async function parseMn3Cached(filePath: string): Promise<Mn3Info> {
       file: path.basename(abs),
       name: null,
       numLevels: null,
+      levels: [],
       keywords: "",
       multi: false,
       urls: [],
@@ -244,4 +269,17 @@ export async function scanMissionsDir(missionsDir: string): Promise<Mn3Info[]> {
   const entries = await fs.readdir(missionsDir);
   const mn3Files = entries.filter((f) => f.toLowerCase().endsWith(".mn3")).sort();
   return Promise.all(mn3Files.map((f) => parseMn3Cached(path.join(missionsDir, f))));
+}
+
+/** A mission's levels as a playlist uses them: the NUMLEVELS count and the level files by number. */
+export interface MissionLevels {
+  numLevels: number | null;
+  levels: MissionLevel[];
+}
+
+/** The levels of `<gamePath>/missions/<missionName>`, or null when the mission cannot be read. */
+export async function readMissionLevels(gamePath: string, missionName: string): Promise<MissionLevels | null> {
+  const info = await parseMn3Cached(path.join(gamePath, "missions", path.basename(missionName)));
+  if (info.error) return null;
+  return { numLevels: info.numLevels, levels: info.levels };
 }
