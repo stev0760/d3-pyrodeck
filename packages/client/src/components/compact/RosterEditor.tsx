@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { seatAdvice } from "@/lib/rosterSeats";
 
 // ---------------------------------------------------------------------------
 // Types (mirror the server's BotRosterData in launcher/botRoster.ts)
@@ -381,19 +382,8 @@ export function RosterEditor({ profileId, onSaved }: RosterEditorProps) {
   const rosterSize = roster.bots.length;
   const target = roster.targetPlayers ?? 0;
   const reserve = roster.reservedSlots ?? 1;
-  const seatsForBots = Math.max(0, maxPlayers - 1 - reserve);
   const rosterFull = rosterSize >= MAX_BOTS;
-  const warnings: string[] = [];
-  if (botCount > seatsForBots) {
-    warnings.push(
-      `Only ${seatsForBots} can join at start: MaxPlayers ${maxPlayers} keeps ${reserve} seat${reserve === 1 ? "" : "s"} free for players.`,
-    );
-  }
-  if (target > 0 && maxPlayers < target + reserve + 1) {
-    warnings.push(
-      `MaxPlayers ${maxPlayers} is too small for a target of ${target} with ${reserve} reserved seat${reserve === 1 ? "" : "s"}: set it to at least ${target + reserve + 1} in Server Config.`,
-    );
-  }
+  const seats = seatAdvice({ maxPlayers, botCount, targetPlayers: target, reservedSlots: reserve });
   const unnamed = botCount - rosterSize;
 
   return (
@@ -453,7 +443,8 @@ export function RosterEditor({ profileId, onSaved }: RosterEditorProps) {
           The roster beyond the bots at start is the pool the population manager draws from. MaxPlayers must be at
           least target + reserved seats + 1 (the server's own seat).
         </p>
-        {warnings.map((w) => (
+        <p className="text-[11px] text-muted-foreground leading-snug">{seats.breakdown}</p>
+        {seats.warnings.map((w) => (
           <p key={w} className="text-[11px] text-amber-400 leading-snug">
             {w}
           </p>
