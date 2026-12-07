@@ -14,7 +14,8 @@ import type { ServerActionError } from "../hooks/useLauncher.ts";
 /** The dot colour of a server's state (the Launch panel's palette). */
 export function rowColor(row: ServerRow): string {
   if (row.held && !isActiveState(row.state)) return "bg-amber-400";
-  if (row.playlist?.status === "restarting" || row.playlist?.status === "holding") return "bg-amber-400 animate-pulse";
+  if (row.playlist?.status === "restarting" || row.playlist?.status === "holding" || row.playlist?.status === "switching")
+    return "bg-amber-400 animate-pulse";
   switch (row.state) {
     case "running":
       return "bg-emerald-500";

@@ -15,6 +15,15 @@ import {
   scriptModeLabel,
   type MissionDetails,
 } from "@/lib/missionCompat";
+import {
+  chooseFirstLevel,
+  chooseLastLevel,
+  entryLevelsLabel,
+  levelName,
+  parseLevelInput,
+  type EntryLevels,
+  type MissionLevel,
+} from "@/lib/entryLevels";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -78,6 +87,102 @@ function ModeLabel({ mode }: { mode: PlaylistMode }) {
 }
 
 // ---------------------------------------------------------------------------
+// Levels of an entry
+// ---------------------------------------------------------------------------
+
+const levelSelectClass =
+  "flex-1 min-w-0 px-1.5 py-1 bg-background border border-border rounded text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring";
+/** One width for every row's level column, so the mission files line up. */
+const levelColumnClass = "flex items-center gap-1 shrink-0 w-60";
+const levelInputClass =
+  "w-12 px-1.5 py-1 bg-background border border-border rounded text-xs text-center text-foreground focus:outline-none focus:ring-1 focus:ring-ring";
+
+/**
+ * Which levels an entry plays: all of them, one, or a range. By number and name when the mission's level list is
+ * known; as plain numbers otherwise (empty first level: all levels; empty last level: to the mission's end).
+ */
+function LevelPicker({
+  value,
+  levels,
+  onChange,
+}: {
+  value: EntryLevels;
+  levels: MissionLevel[] | null;
+  onChange: (levels: EntryLevels) => void;
+}) {
+  const all = value.startingLevel === undefined && value.endLevel === undefined;
+  const first = value.startingLevel ?? 1;
+
+  if (levels) {
+    if (levels.length === 1 && all) {
+      return (
+        <div className={`${levelColumnClass} text-[10px] text-muted-foreground`} title={levelName(levels[0].file)}>
+          1 level
+        </div>
+      );
+    }
+    return (
+      <div className={levelColumnClass} title={entryLevelsLabel(value, levels)}>
+        <select
+          aria-label="First level"
+          value={all ? "" : String(first)}
+          onChange={(e) => onChange(chooseFirstLevel(value, e.target.value ? Number(e.target.value) : undefined))}
+          className={levelSelectClass}
+        >
+          <option value="">All levels</option>
+          {levels.map((l) => (
+            <option key={l.number} value={l.number}>
+              {l.number} {levelName(l.file)}
+            </option>
+          ))}
+        </select>
+        {!all && (
+          <select
+            aria-label="Last level"
+            value={value.endLevel === undefined ? "" : String(value.endLevel)}
+            onChange={(e) => onChange(chooseLastLevel(value, e.target.value ? Number(e.target.value) : undefined))}
+            className={levelSelectClass}
+          >
+            {levels
+              .filter((l) => l.number >= first)
+              .map((l) => (
+                <option key={l.number} value={l.number}>
+                  {l.number === first ? "only" : `to ${l.number} ${levelName(l.file)}`}
+                </option>
+              ))}
+            <option value="">to the end</option>
+          </select>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className={levelColumnClass} title={`${entryLevelsLabel(value)}. Empty: all levels; no last level: to the end`}>
+      <input
+        type="number"
+        aria-label="First level"
+        value={value.startingLevel ?? ""}
+        onChange={(e) => onChange({ startingLevel: parseLevelInput(e.target.value), endLevel: value.endLevel })}
+        placeholder="Lvl"
+        min={1}
+        className={levelInputClass}
+      />
+      <span className="text-[10px] text-muted-foreground">to</span>
+      <input
+        type="number"
+        aria-label="Last level"
+        value={value.endLevel ?? ""}
+        onChange={(e) => onChange({ startingLevel: value.startingLevel, endLevel: parseLevelInput(e.target.value) })}
+        placeholder="end"
+        min={1}
+        className={levelInputClass}
+      />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Entry editor row
 // ---------------------------------------------------------------------------
 
@@ -87,6 +192,7 @@ function EntryRow({
   total,
   missionListId,
   warning,
+  levels,
   onUpdate,
   onRemove,
   onMove,
@@ -96,13 +202,15 @@ function EntryRow({
   total: number;
   missionListId: string;
   warning?: string | null;
+  /** The mission's levels, when its scan is known. */
+  levels: MissionLevel[] | null;
   onUpdate: (updates: Partial<PlaylistEntry>) => void;
   onRemove: () => void;
   onMove: (dir: -1 | 1) => void;
 }) {
   return (
     <div
-      className={`flex items-center gap-2 px-2 py-1.5 bg-muted/40 rounded border ${
+      className={`flex flex-wrap items-center gap-2 px-2 py-1.5 bg-muted/40 rounded border ${
         warning ? "border-red-500/40" : "border-border/40"
       }`}
     >
@@ -144,7 +252,7 @@ function EntryRow({
         onChange={(e) => onUpdate({ missionName: e.target.value })}
         placeholder="mission.mn3"
         list={missionListId}
-        className="flex-1 min-w-0 px-2 py-1 bg-background border border-border rounded text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
+        className="flex-1 min-w-[8rem] px-2 py-1 bg-background border border-border rounded text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
       />
 
       {warning && (
@@ -153,17 +261,10 @@ function EntryRow({
         </span>
       )}
 
-      {/* Starting level */}
-      <input
-        type="number"
-        value={entry.startingLevel ?? ""}
-        onChange={(e) =>
-          onUpdate({ startingLevel: e.target.value ? parseInt(e.target.value, 10) : undefined })
-        }
-        placeholder="Lvl"
-        min={1}
-        title="Starting level (optional)"
-        className="w-12 px-1.5 py-1 bg-background border border-border rounded text-xs text-center text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+      <LevelPicker
+        value={{ startingLevel: entry.startingLevel, endLevel: entry.endLevel }}
+        levels={levels}
+        onChange={(l) => onUpdate(l)}
       />
 
       <button
@@ -229,7 +330,7 @@ function PlaylistDetail({
   // New entry form
   const [newLabel, setNewLabel] = useState("");
   const [newMission, setNewMission] = useState("");
-  const [newLevel, setNewLevel] = useState("");
+  const [newLevels, setNewLevels] = useState<EntryLevels>({});
 
   // Available mission files from gamePath/missions/ (+ mode-compat details)
   const [missions, setMissions] = useState<string[]>([]);
@@ -286,6 +387,13 @@ function PlaylistDetail({
 
   const incompatibleCount = entries.filter((e) => entryWarning(e.missionName) !== null).length;
 
+  /** A mission's levels from the scan (its file name matched without case), or null when not known. */
+  const levelsOf = (missionName: string): MissionLevel[] | null => {
+    const lower = missionName.trim().toLowerCase();
+    const d = missionDetails[missionName] ?? Object.values(missionDetails).find((m) => m.file.toLowerCase() === lower);
+    return d && !d.error && d.levels && d.levels.length > 0 ? d.levels : null;
+  };
+
   const mark = () => { setDirty(true); setSaved(false); };
 
   const updateEntry = (index: number, updates: Partial<PlaylistEntry>) => {
@@ -313,12 +421,13 @@ function PlaylistDetail({
       id: crypto.randomUUID(),
       label: newLabel.trim(),
       missionName: newMission.trim(),
-      startingLevel: newLevel ? parseInt(newLevel, 10) : undefined,
+      startingLevel: newLevels.startingLevel,
+      endLevel: newLevels.endLevel,
     };
     setEntries((prev) => [...prev, entry]);
     setNewLabel("");
     setNewMission("");
-    setNewLevel("");
+    setNewLevels({});
     mark();
   };
 
@@ -427,7 +536,7 @@ function PlaylistDetail({
               )}
             </label>
             <div className="text-[10px] text-muted-foreground">
-              {missionsError ?? "Label | Mission file (.mn3) | Start level"}
+              {missionsError ?? "Label | Mission file (.mn3) | Levels"}
             </div>
           </div>
 
@@ -445,6 +554,7 @@ function PlaylistDetail({
                   total={entries.length}
                   missionListId={missionListId}
                   warning={entryWarning(entry.missionName)}
+                  levels={levelsOf(entry.missionName)}
                   onUpdate={(updates) => updateEntry(i, updates)}
                   onRemove={() => removeEntry(i)}
                   onMove={(dir) => moveEntry(i, dir)}
@@ -468,7 +578,7 @@ function PlaylistDetail({
           )}
 
           {/* Add entry */}
-          <div className="flex items-center gap-2 p-2 bg-muted/20 border border-border/40 rounded">
+          <div className="flex flex-wrap items-center gap-2 p-2 bg-muted/20 border border-border/40 rounded">
             <span className="text-xs text-muted-foreground shrink-0">Add</span>
             <input
               type="text"
@@ -484,18 +594,10 @@ function PlaylistDetail({
               onChange={(e) => setNewMission(e.target.value)}
               placeholder="mission.mn3"
               list={missionListId}
-              className="flex-1 min-w-0 px-2 py-1 bg-background border border-border rounded text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
+              className="flex-1 min-w-[8rem] px-2 py-1 bg-background border border-border rounded text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
               onKeyDown={(e) => { if (e.key === "Enter") addEntry(); }}
             />
-            <input
-              type="number"
-              value={newLevel}
-              onChange={(e) => setNewLevel(e.target.value)}
-              placeholder="Lvl"
-              min={1}
-              title="Starting level (optional)"
-              className="w-12 px-1.5 py-1 bg-background border border-border rounded text-xs text-center text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-            />
+            <LevelPicker value={newLevels} levels={levelsOf(newMission)} onChange={setNewLevels} />
             <Button
               size="xs"
               onClick={addEntry}
@@ -530,9 +632,10 @@ function PlaylistDetail({
             />
           </div>
           <p className="mt-1 text-[10px] text-muted-foreground">
-            A new mission needs a server restart. When a mission ends, the players are held in place with a countdown
-            in chat, so they see the scores and can quit before the server goes; anyone still on is told the server
-            has quit. 0 restarts at once. Skipped when no human is on.
+            A new mission needs a server restart. When an entry ends and the next is another mission, the players are
+            held in place with a countdown in chat, so they see the scores and can quit before the server goes; anyone
+            still on is told the server has quit. 0 restarts at once. Skipped when no human is on. The next entry in
+            the same mission needs no restart: the players stay on through one more level load.
           </p>
         </div>
 
@@ -595,8 +698,8 @@ function PlaylistDetail({
                 />
               </div>
               <div className="col-span-3 text-[10px] text-muted-foreground">
-                Voting only triggers when the server has a time limit and no kill goal.
-                Players vote by typing a single digit (1–{voting.optionCount}) in chat.
+                Voting only triggers when the server has a time limit and no kill goal, on an entry&apos;s last level.
+                Players vote by typing a single digit in chat; the last option, Stay, keeps the map being played.
               </div>
             </div>
           )}

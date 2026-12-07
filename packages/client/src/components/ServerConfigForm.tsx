@@ -6,6 +6,7 @@ import {
   missionSupports,
   type MissionDetails,
 } from "@/lib/missionCompat";
+import { levelName } from "@/lib/entryLevels";
 import { MissionUrlEditor } from "./MissionUrlEditor";
 import { fetchMissionHost, type MissionHostState } from "@/lib/missionHost";
 
@@ -609,7 +610,13 @@ export function ServerConfigForm({ profileId, onSaved }: ServerConfigFormProps) 
               />
             </div>
           )}
-          <Field label="Starting Level" hint="(1 = first level in mission)">
+          <Field
+            label="Starting Level"
+            hint={(() => {
+              const file = selectedMission?.levels?.find((l) => l.number === data.startingLevel)?.file;
+              return file ? `(${levelName(file)})` : "(1 = first level in mission)";
+            })()}
+          >
             <NumberInput
               value={data.startingLevel}
               onChange={(v) => update({ startingLevel: Math.max(1, v) })}

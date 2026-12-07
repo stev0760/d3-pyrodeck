@@ -25,6 +25,7 @@ function StatusDot({ status }: { status: PlaylistStatus["status"] }) {
     active: "bg-green-500",
     voting: "bg-amber-400",
     holding: "bg-amber-400",
+    switching: "bg-amber-400",
     restarting: "bg-primary",
     paused: "bg-destructive",
   };
@@ -147,6 +148,13 @@ export function PlaylistPanel({ playlists, status, onActivate, onDeactivate, onR
                 : ", waiting for the level to reload"}
             </p>
           )}
+          {status.status === "switching" && (
+            <p className="text-[10px] text-amber-400">
+              Changing level
+              {status.switchEntry ? <> to <span className="font-medium">{status.switchEntry.label}</span></> : null}
+              , no restart
+            </p>
+          )}
           {status.status === "paused" && (
             <div className="space-y-1">
               <p className="text-[10px] text-destructive bg-destructive/10 border border-destructive/40 rounded px-1.5 py-1 break-words">
@@ -169,11 +177,12 @@ export function PlaylistPanel({ playlists, status, onActivate, onDeactivate, onR
             </p>
           )}
 
-          {/* Current mission */}
-          {status.currentEntry && (
+          {/* Current mission: the entry the server runs (currentEntry is the next one while a change is under way) */}
+          {(status.runningEntry ?? status.currentEntry) && (
             <div className="text-[10px] text-muted-foreground">
               <span className="text-foreground/60">Now:</span>{" "}
-              <span className="text-foreground/80">{status.currentEntry.label}</span>
+              <span className="text-foreground/80">{(status.runningEntry ?? status.currentEntry)!.label}</span>
+              {status.levelNumber ? <span> · level {status.levelNumber}</span> : null}
             </div>
           )}
 
@@ -199,7 +208,7 @@ export function PlaylistPanel({ playlists, status, onActivate, onDeactivate, onR
               <p className="text-[10px] text-muted-foreground font-medium">Vote options:</p>
               {status.voteOptions.map((opt, i) => (
                 <div key={opt.id} className="text-[10px] text-foreground/70">
-                  {i + 1}. {opt.label}
+                  {i + 1}. {opt.id === status.voteStayId ? `Stay on ${opt.label}` : opt.label}
                 </div>
               ))}
             </div>

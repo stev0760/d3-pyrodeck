@@ -15,7 +15,7 @@ export type ServerState = "stopped" | "starting" | "running" | "stopping" | "cra
 export interface ServerPlaylistRow {
   id: string;
   name: string;
-  status: "inactive" | "active" | "voting" | "holding" | "restarting" | "paused";
+  status: "inactive" | "active" | "voting" | "holding" | "switching" | "restarting" | "paused";
   currentEntry: string | null;
   pausedReason: string | null;
 }
@@ -81,6 +81,7 @@ export function rowStateLabel(row: ServerRow): string {
   if (row.held && !isActiveState(row.state)) return "holding ports";
   if (row.playlist?.status === "restarting") return "restarting";
   if (row.playlist?.status === "holding") return "holding";
+  if (row.playlist?.status === "switching") return "changing level";
   return row.state ?? (row.console === "ready" ? "connected" : "disconnected");
 }
 

@@ -112,6 +112,7 @@ describe("rows", () => {
   it("reads a playlist restart and a held server before the process state", () => {
     expect(rowStateLabel(row("a", { state: "stopped", playlist: { id: "p", name: "P", status: "restarting", currentEntry: null, pausedReason: null } }))).toBe("restarting");
     expect(rowStateLabel(row("a", { state: "running", playlist: { id: "p", name: "P", status: "holding", currentEntry: null, pausedReason: null } }))).toBe("holding");
+    expect(rowStateLabel(row("a", { state: "running", playlist: { id: "p", name: "P", status: "switching", currentEntry: null, pausedReason: null } }))).toBe("changing level");
     expect(rowStateLabel(row("a", { state: "stopped", held: { why: "no login", pid: 9 } }))).toBe("holding ports");
     expect(rowStateLabel(row("a", { state: "running" }))).toBe("running");
   });

@@ -3,6 +3,8 @@
  * playlist editor. Mirrors the server's Mn3Scanner output shapes.
  */
 
+import type { MissionLevel } from "./entryLevels.ts";
+
 /** Per-mode compatibility from the server's .mn3 scan (Mn3Scanner). */
 export interface ModeSupport {
   compatible: boolean;
@@ -13,6 +15,8 @@ export interface MissionDetails {
   file: string;
   name: string | null;
   numLevels: number | null;
+  /** The levels the .msn lists, by number (absent from older Pyrodeck servers). */
+  levels?: MissionLevel[];
   keywords: string;
   multi: boolean;
   /** Mission-level URL lines: the download links offered to clients that lack the mission. */

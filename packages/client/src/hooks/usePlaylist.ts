@@ -11,7 +11,10 @@ export interface PlaylistEntry {
   id: string;
   label: string;
   missionName: string;
+  /** First level (absent: 1). */
   startingLevel?: number;
+  /** Last level, inclusive (absent: the mission's last). */
+  endLevel?: number;
   weight?: number;
 }
 
@@ -49,7 +52,7 @@ export interface RotationCheck {
 }
 
 export interface PlaylistStatus {
-  status: "inactive" | "active" | "voting" | "holding" | "restarting" | "paused";
+  status: "inactive" | "active" | "voting" | "holding" | "switching" | "restarting" | "paused";
   activePlaylistId: string | null;
   currentIndex: number;
   currentEntry: PlaylistEntry | null;
@@ -62,6 +65,14 @@ export interface PlaylistStatus {
   /** While holding: the mission the restart goes to, and when (epoch ms; null until the loop-back level is up). */
   holdEntry?: PlaylistEntry | null;
   holdEndsAt?: number | null;
+  /** The entry the server runs (currentEntry is the next one while a change is under way). */
+  runningEntry?: PlaylistEntry | null;
+  /** While switching: the entry in the same mission the server is being moved to, without a restart. */
+  switchEntry?: PlaylistEntry | null;
+  /** The level the server is on in the running entry's mission, when known. */
+  levelNumber?: number | null;
+  /** The vote option that keeps the running entry ("Stay on X"). */
+  voteStayId?: string | null;
   /** The last time the active playlist's missions were pointed at the mission host (null while it is off). */
   downloads?: PlaylistDownloads | null;
   rotationCheck?: RotationCheck;
@@ -132,12 +143,14 @@ export function usePlaylist({ serverId, view, views, onServerMessage, nameOf, no
         void fetchStatus(id);
         onChanged?.();
       } else if (msg.type === "playlist_vote_announce") {
-        const { options } = msg.payload as { options: PlaylistEntry[] };
-        notify?.(named(`Vote open: ${options.map((o, i) => `${i + 1}. ${o.label}`).join("  ")}`), "info");
+        const { options } = msg.payload as { options: (PlaylistEntry & { stay?: boolean })[] };
+        const label = (o: PlaylistEntry & { stay?: boolean }) => (o.stay ? `Stay on ${o.label}` : o.label);
+        notify?.(named(`Vote open: ${options.map((o, i) => `${i + 1}. ${label(o)}`).join("  ")}`), "info");
       } else if (msg.type === "playlist_vote_result") {
-        const { winner, counts } = msg.payload as { winner: PlaylistEntry; counts: number[] };
+        const { winner, counts } = msg.payload as { winner: PlaylistEntry & { stay?: boolean }; counts: number[] };
         const total = counts?.reduce((a, b) => a + b, 0) ?? 0;
-        notify?.(named(`Vote winner: ${winner.label} (${total} vote${total === 1 ? "" : "s"})`), "info");
+        const what = winner.stay ? `Stay on ${winner.label}` : winner.label;
+        notify?.(named(`Vote winner: ${what} (${total} vote${total === 1 ? "" : "s"})`), "info");
       } else if (msg.type === "playlist_status") {
         onChanged?.();
       }
