@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { sayToAll } from "../players/playerActions.js";
-import { isBotName, parseConsoleLine } from "../events/consoleLines.js";
+import { isBotName, parseConsoleLine, splitGluedLine } from "../events/consoleLines.js";
 import { humansIn, parsePlayers } from "../parser/parsers/players.js";
 import type { PlaylistHostingReport } from "../gamefiles/missionHosting.js";
 import type { MissionLevels } from "../gamefiles/Mn3Scanner.js";
@@ -725,8 +725,10 @@ export class PlaylistManager extends EventEmitter {
     const lines = this.stdoutLineBuffer.split("\n");
     // Keep the incomplete last fragment in the buffer
     this.stdoutLineBuffer = lines.pop() ?? "";
+    // A re-attached server's lines come from its console, which runs the engine's messages together on one line
+    // ("Ending level.Opening level 'X.d3l'..."): take them one at a time.
     for (const line of lines) {
-      this.onStdoutLine(line);
+      for (const message of splitGluedLine(line)) this.onStdoutLine(message);
     }
   }
 

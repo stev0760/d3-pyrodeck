@@ -145,6 +145,28 @@ describe("parseConsoleLines", () => {
     ]);
   });
 
+  it("splits a level change as the remote console sends it", () => {
+    // Matcen 0.10.22 over the console, 2026-12-07: no line breaks between these messages.
+    expect(splitGluedLine("Ending level.Opening level 'Insomniac.d3l'...Downloading mission data...")).toEqual([
+      "Ending level.",
+      "Opening level 'Insomniac.d3l'...",
+      "Downloading mission data...",
+    ]);
+    expect(
+      splitGluedLine("Mission over.  Looping back to first level in mission file.Opening level 'TheCore.d3l'..."),
+    ).toEqual(["Mission over.  Looping back to first level in mission file.", "Opening level 'TheCore.d3l'..."]);
+  });
+
+  it("starts a chat line where its star is, and keeps it whole", () => {
+    expect(splitGluedLine("Analyzing data...*Eve says: Opening level 'Fake.d3l'...")).toEqual([
+      "Analyzing data...",
+      "*Eve says: Opening level 'Fake.d3l'...",
+    ]);
+    expect(parseConsoleLines("Analyzing data...*Eve says: Opening level 'Fake.d3l'...")).toEqual([
+      { kind: "chat", name: "Eve", text: "Opening level 'Fake.d3l'..." },
+    ]);
+  });
+
   it("keeps a chat line glued after the load progress whole", () => {
     expect(
       parseConsoleLines("level 2 100 Percent Complete\b\b\b*Eve says: 5 Percent Complete*Bob has joined CTF"),

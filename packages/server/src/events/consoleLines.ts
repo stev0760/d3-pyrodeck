@@ -97,9 +97,6 @@ export function parseConsoleLine(rawLine: string): ConsoleLine | null {
   let line = rawLine.replace(/^[\s\b]+/, "").replace(/[\r\n]+$/, "").replace(/^(?:Ending level\.)+/, "");
   if (!line) return null;
 
-  const opening = OPENING_RE.exec(line);
-  if (opening) return { kind: "level", level: opening[1].replace(/\.d3l$/i, "") };
-
   if (line.startsWith("*")) {
     // Chat first: a chat line's text must never read as a join or a leave.
     const chat = CHAT_RE.exec(line);
@@ -117,6 +114,9 @@ export function parseConsoleLine(rawLine: string): ConsoleLine | null {
     return null;
   }
 
+  const opening = OPENING_RE.exec(line);
+  if (opening) return { kind: "level", level: opening[1].replace(/\.d3l$/i, "") };
+
   line = line.replace(/\s+$/, "");
   const added = BOT_ADDED_RE.exec(line) ?? BOT_SPAWNED_RE.exec(line);
   if (added) return { kind: "bot-added", name: added[1], slot: Number(added[2]) };
@@ -127,21 +127,25 @@ export function parseConsoleLine(rawLine: string): ConsoleLine | null {
 }
 
 const GLUE_POINT = /Ending level\.|Opening level '[^']*'\.\.\.|\d+ Percent Complete/;
+/** Where the next message starts on the line: a level opening, or a "*" line (chat, a join or a leave). */
+const NEXT_MESSAGE = /Opening level '|\*/;
 
 /**
- * Split a console line where a message without a newline is followed by the
- * next one. A chat line ends with its own newline and its text may contain
- * anything, so whatever follows a glue point is taken whole once it reads as
- * chat: a player cannot type a glue point and a join after it.
+ * Split a console line where a message without a newline is followed by the next one: after a glue point, and
+ * before a level opening or a "*" line ("Mission over." ... "Opening level 'X.d3l'..."). A "*" line ends with its
+ * own newline and a chat line's text may contain anything, so it is taken whole: a player cannot type a glue point
+ * and a join or a level opening after it.
  */
 export function splitGluedLine(line: string): string[] {
   const out: string[] = [];
   let rest = line;
-  while (!CHAT_RE.test(rest.replace(/^[\s\b]+/, ""))) {
+  while (rest && !rest.replace(/^[\s\b]+/, "").startsWith("*")) {
     const glue = GLUE_POINT.exec(rest);
-    if (!glue) break;
-    const end = glue.index + glue[0].length;
-    out.push(rest.slice(0, end));
+    const next = NEXT_MESSAGE.exec(rest.slice(1));
+    if (!glue && !next) break;
+    const end = Math.min(glue ? glue.index + glue[0].length : Infinity, next ? next.index + 1 : Infinity);
+    const part = rest.slice(0, end);
+    if (part.replace(/[\s\b]+/g, "")) out.push(part);
     rest = rest.slice(end);
   }
   if (rest) out.push(rest);

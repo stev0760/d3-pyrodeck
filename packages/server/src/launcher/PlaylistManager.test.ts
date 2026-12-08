@@ -1469,6 +1469,33 @@ describe("PlaylistManager — the next entry in the same mission", () => {
     expect(r.mgr.getStatus()).toMatchObject({ status: "holding", holdEntry: { label: "Pillars" } });
   });
 
+  it("a re-attached server's console, which runs the level messages together on one line", async () => {
+    // As Matcen 0.10.22 sent them over the console (2026-12-07), load progress shortened.
+    const r = await levelsRig([furyLevel("Fury L1", 1), furyLevel("Fury L5-6", 5, 6)]);
+    const console = (text: string) => r.mgr.onStdoutChunk(`${text}\n`);
+    console("Opening level 'TheCore.d3l'...Fury level 1 100 Percent Complete*Alpha[BOT] has joined the Anarchy");
+
+    console("Ending level.Opening level 'HalfPipe.d3l'...Downloading mission data...Fury level 2 1 Percent Complete");
+    expect(r.mgr.getStatus()).toMatchObject({ status: "switching", switchEntry: { label: "Fury L5-6" } });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(r.sent.at(-1)).toBe("$warp 5");
+    console("Ending level.Opening level 'Taurus.d3l'...Downloading mission data...");
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", currentEntry: { label: "Fury L5-6" }, levelNumber: 5 });
+
+    console("Ending level.Opening level 'Paranoia.d3l'...Downloading mission data...");
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", currentEntry: { label: "Fury L5-6" }, levelNumber: 6 });
+
+    // The mission ends and loops back to level 1, Fury L1's level: no warp.
+    const warps = r.sent.filter((c) => c.startsWith("$warp")).length;
+    console(
+      "Ending level.Mission over.  Looping back to first level in mission file." +
+        "Opening level 'TheCore.d3l'...Downloading mission data...",
+    );
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", currentEntry: { label: "Fury L1" }, levelNumber: 1 });
+    expect(r.sent.filter((c) => c.startsWith("$warp")).length).toBe(warps);
+    expect(r.rotated).toEqual([]);
+  });
+
   it("with nobody on, the warp goes once the level has settled", async () => {
     const r = await levelsRig([furyLevel("Fury L1", 1), furyLevel("Fury L3", 3)]);
     r.open("TheCore.d3l");
