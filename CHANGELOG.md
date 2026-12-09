@@ -2,6 +2,36 @@
 
 All notable changes to D3 Pyrodeck are documented here.
 
+## [0.6.2] - 2026-12-08
+
+A playlist entry can play one level or a range of levels of a mission.
+
+### Added
+- **Levels per entry.** A playlist entry plays every level of its mission, one level, or a range, picked by number
+  and name in the editor. The vote and the "Game ending" lines run on the entry's last level.
+- **The next entry in the same mission needs no restart.** When an entry ends, the server loads its next level and
+  Pyrodeck holds the players there (`$wait on`) with "Changing to <label>. One more level load, stay connected." Once
+  every player who was on is back in the level (45 s at most), it sends `$warp` to the entry's first level and lets the
+  players go when that level opens. The players stay connected. A change to another mission still restarts the server
+  after the hold.
+- **Stay.** The vote offers the running entry as one more option, "Stay on <label>". If it wins, nothing restarts.
+- **Seats in the roster editor.** Bot Roster shows how MaxPlayers splits into seats (one for the server, the reserved
+  ones, the rest for bots and players) and warns when the first player to join will make a bot leave.
+- A number typed after a vote has closed gets one reply: "Vote closed: next is <label>."
+- **API.** Playlist entries take `endLevel`. `playlist_status` adds the status `switching` and `runningEntry`,
+  `switchEntry`, `levelNumber` and `voteStayId`. The mission list in `GET /api/game-files/missions` names each
+  mission's levels.
+
+### Fixed
+- **A playlist missed the level changes of a server it re-attached to.** After a Pyrodeck restart, the server's
+  console runs several messages together on one line, and the playlist read only the first. A mission of several
+  levels then got no "Game ending" lines and no vote until the mission ended. Each message is now read on its own.
+- **A chat line could be taken for a level start.** A player who typed `Opening level '<file>'...` in chat made
+  Pyrodeck record a level start. Chat is now read as chat first.
+- **The hold missed CTF players.** CTF prints no join line when a player re-enters the level or reconnects, so the
+  hold waited its full 45 s and a player who reconnected could go uncounted. The hold now reads `$players` every few
+  seconds.
+
 ## [0.6.1] - 2026-11-20
 
 A server can be listed on game trackers from the panel.

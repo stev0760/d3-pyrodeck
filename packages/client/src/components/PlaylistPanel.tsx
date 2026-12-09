@@ -94,7 +94,7 @@ export function PlaylistPanel({ playlists, status, onActivate, onDeactivate, onR
                 <option value="">Select playlist...</option>
                 {playlists.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name} ({p.entries.length} missions)
+                    {p.name} ({p.entries.length} {p.entries.length !== 1 ? "entries" : "entry"})
                   </option>
                 ))}
               </select>

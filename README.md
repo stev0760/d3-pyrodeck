@@ -25,8 +25,8 @@ The panel on a desktop and on a phone, running three Matcen servers with bots.
   with a reason, and a history of who joined and when.
 - **Bots, on a Matcen server.** Add and remove bots, change difficulty and teams, and set how many players the server
   keeps.
-- **Playlists.** Rotate a server through a list of missions in order, shuffled or weighted, with an optional player
-  vote and a countdown in chat before each change.
+- **Playlists.** Rotate a server through missions, or chosen levels of them, in order, shuffled or weighted, with an
+  optional player vote and a countdown in chat before each change.
 - **Mission downloads.** Serve your custom missions to players who join without them.
 - **Keeping a server up.** A crashed server is relaunched, a hung one is restarted, an empty one can be restarted
   after an uptime limit, and servers start with Pyrodeck after a reboot. Restarting Pyrodeck does not stop a server.
@@ -63,14 +63,14 @@ also run by hand on Windows; 0.6.0 itself has not been run on Windows yet.
 To check a download, put `SHA256SUMS.txt` from the same release in the same directory, then:
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS.txt        # Linux: "pyrodeck-v0.6.1-linux-x64.tar.gz: OK"
+sha256sum --check --ignore-missing SHA256SUMS.txt        # Linux: "pyrodeck-v0.6.2-linux-x64.tar.gz: OK"
 shasum -a 256 --check --ignore-missing SHA256SUMS.txt    # macOS
 ```
 
 On Windows, in PowerShell, compare the hash with the package's line in `SHA256SUMS.txt`:
 
 ```powershell
-(Get-FileHash .\pyrodeck-v0.6.1-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\pyrodeck-v0.6.2-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
 ```
 
 A mismatch, or `FAILED`, means the file is not the one the workflow built: download it again, and do not run it.
@@ -115,7 +115,7 @@ Pyrodeck listens on this machine only. To reach the panel from elsewhere, put it
 
 ## Known limitations
 
-- Playlist rotation is **best-effort**: D3 has no native mission rotation, so every transition is a full server stop → config swap → relaunch. Players must manually reconnect after each rotation (D3 clients cannot be told to reconnect), and the restart can occasionally fail. Treat rotation as a convenience feature, not a guaranteed-uptime mechanism
+- Playlist rotation is **best-effort**: D3 has no native mission rotation, so every change to another mission is a full server stop → config swap → relaunch. Players must manually reconnect after it (D3 clients cannot be told to reconnect), and the restart can occasionally fail. A change to the next entry in the same mission is a level warp, and the players stay connected. Treat rotation as a convenience feature, not a guaranteed-uptime mechanism
 - Connect mode logs in to one remote console at a time; the servers Pyrodeck launches run beside it
 - Player history and rules see only what the server prints on its console: team and private chat are invisible, and a player who drops during a level change is recorded as gone two minutes into the next level
 - On retail 1.4 and the open-source engine, console text containing `%` is formatted twice by the server itself and can crash it, so a player whose name or chat contains `%` may crash such a server before the nickname rule can kick them. Matcen 0.10.4 and later are not affected

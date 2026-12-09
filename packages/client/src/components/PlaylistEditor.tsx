@@ -887,7 +887,7 @@ export function PlaylistEditor({
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-foreground truncate">{pl.name}</p>
                     <p className="text-[10px] text-muted-foreground">
-                      <ModeLabel mode={pl.mode} /> · {pl.entries.length} mission{pl.entries.length !== 1 ? "s" : ""}
+                      <ModeLabel mode={pl.mode} /> · {pl.entries.length} {pl.entries.length !== 1 ? "entries" : "entry"}
                       {pl.voting.enabled && " · voting on"}
                     </p>
                     {rows.length > 0 && (

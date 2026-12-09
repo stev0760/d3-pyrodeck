@@ -636,10 +636,16 @@ Status endpoint: `GET /api/setup/status` returns provisioning state (which files
 - **Shuffle** — Fisher-Yates shuffle; reshuffle on each full loop
 - **Weighted** — random draw by relative weight (e.g., `weight: 3` means 3× more likely to be drawn)
 
-Each entry specifies a display label, the `.mn3` mission filename, and an optional starting level within the mission.
+Each entry specifies a display label, the `.mn3` mission filename, and the levels it plays: `startingLevel` (absent:
+1) and `endLevel`, inclusive (v0.6.2; absent: the mission's last). The routes keep the levels whole, from 1, the last
+not before the first, and within the mission's level count where the mission can be read.
 
 #### Level-End Detection
 D3 dedicated server prints `"Ending level."` to stdout at the end of every level. Pyrodeck buffers stdout in 4KB chunks and splits on newlines before matching, so the signal is never missed due to chunk boundaries. `"Mission over. Looping back to first level..."` is also detected (full `.mn3` cycle).
+
+A re-attached server (E.5) has no stdout: its lines come from the remote console, which runs the engine's messages
+together on one line (`Ending level.Opening level 'X.d3l'...`). The playlist takes each message of such a line in turn
+(`splitGluedLine`, v0.6.2), and reads a `*` line (chat, a join or a leave) as that before anything else.
 
 #### Rotation Sequence
 1. `"Mission over."` fires (after `"Ending level."`) → rotation triggered
@@ -676,11 +682,43 @@ D3 dedicated server prints `"Ending level."` to stdout at the end of every level
    `GET /api/playlists/status` and `playlist_status` carry
    `rotationCheck: { state: "idle"|"relaunching"|"waiting", attempt, maxRetries, deadline }`.
 
+#### Levels and same-mission switches (v0.6.2)
+The level number comes from the mission's level list (the `Opening level` file), counted from the entry's first level
+when the mission cannot be read. An entry ends when its last level ends (`"Ending level."` on that level) or at
+`"Mission over."`; the vote and the `Game ending` lines run on its last level only.
+
+- **Next entry in another mission:** the rotation above. When the entry ended mid-mission, the level the server loads
+  next is the hold's.
+- **Next entry in the same mission:** no restart; status `switching`. As soon as the next level opens, the players are
+  held (`$wait on`) and told in one line (`Changing to <label>. One more level load, stay connected.`). Pyrodeck reads
+  `$players` every 3 s until every human on at the entry's end is listed in the level, then sends `$warp <n>` to the
+  entry's first level, unless that is the level that opened; `$wait off` when it opens. A client still loading when
+  a level ends is dropped by the server ("Server changed levels"), hence the wait. Each wait gives up: no level after
+  20 s (the warp is sent), not everyone back after 45 s (the warp is sent), no target level after 30 s (the players
+  are let go). With nobody on, the warp goes 3 s after the level opens.
+- **Stay:** the vote offers the running entry as one more option (`voteStayId`, "Stay on <label>"). If it wins,
+  nothing restarts; a single level of a longer mission is reached again by the same warp.
+- A digit typed after the vote has closed gets `Vote closed: next is <label>.` once per player, at most every 5 s.
+- A launch writes `SetLevel=1` for an entry without a first level when an earlier entry left another level there.
+
+`playlist_status` carries `runningEntry` (the entry the server runs; `currentEntry` is the next one while a change
+is under way), `switchEntry`, `levelNumber` and `voteStayId`.
+
+The hold reads `$players` too (v0.6.2), since CTF prints no join line when a client re-enters the level or
+reconnects: once the level is frozen, every 3 s (every 5 s during the countdown). The first human listed starts the
+countdown; one first listed during it gets the opening lines again. A join line still starts it on Anarchy. While the
+roster counts nobody and a hold would run, `$players` is also read once a minute on the entry's last level (only in
+the last three minutes of a timed one), so a human the stock lines missed is counted. A reply never removes anyone,
+since a player still loading is not listed.
+
 #### Position across a Pyrodeck restart
-`playlist-state.json` holds `{ activePlaylistId, currentIndex, shuffleOrder, paused, pending }`. `currentIndex` is
+`playlist-state.json` holds `{ activePlaylistId, currentIndex, shuffleOrder, paused, pending, levelNumber,
+runningEntryId }` (the last two since v0.6.2: the level the server was on and the entry it runs, so a re-attached
+server goes on where it was; absent, the entry at `currentIndex` and no level). `currentIndex` is
 the entry the server runs, `shuffleOrder` the rest of the shuffle round. `pending: { kind, since }` is set while that
-entry is not the server's yet: `activation` (activated, not loaded), `hold`, or `restart` (handed to the launcher at
-`since`, not healthy yet). The file is written whole and renamed into place, in order, at activation, at a hold's
+entry is not the server's yet: `activation` (activated, not loaded), `hold`, `restart` (handed to the launcher at
+`since`, not healthy yet), or `switch` (v0.6.2: a same-mission switch under way; finished with a `$warp` on
+re-attach, or with a launch into the entry when the server is down). The file is written whole and renamed into place, in order, at activation, at a hold's
 start, at the hand-off, at the healthy restart (or a rotation called off), at a hold called off, at a launch that
 loads the entry, and at pause, resume and deactivation.
 
@@ -811,7 +849,7 @@ server's messages carry `serverId` (Addendum H.8).
 | `POST` | `/api/playlists/deactivate` | Deactivate current playlist |
 | `GET` | `/api/playlists/status` | Current PlaylistManager status, `downloads` included (C.4) |
 
-`PlaylistEntry: { id, label, missionName, startingLevel?, weight? }`
+`PlaylistEntry: { id, label, missionName, startingLevel?, endLevel?, weight? }` (`endLevel` since v0.6.2)
 `PlaylistVoting: { enabled, preAnnounceSeconds, voteOpenSeconds, optionCount }`
 `Playlist: { id, name, mode ("sequential"|"shuffle"|"weighted"), entries[], voting, createdAt, updatedAt }`
 
