@@ -31,6 +31,9 @@ A playlist entry can play one level or a range of levels of a mission.
 - **The hold missed CTF players.** CTF prints no join line when a player re-enters the level or reconnects, so the
   hold waited its full 45 s and a player who reconnected could go uncounted. The hold now reads `$players` every few
   seconds.
+- **A mission whose last level loops back never rotated.** Some stock missions, Dementia and Fury among them, send
+  their last level back to level 1 without the "Mission over." line, so a playlist entry for the whole mission ran
+  until the server restarted. The entry now ends when its last level ends.
 
 ## [0.6.1] - 2026-11-20
 
