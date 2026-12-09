@@ -13,8 +13,8 @@ describe("parsePlayers", () => {
   });
 
   it("keeps names with spaces and colons, and slots past 9", () => {
-    const parsed = parsePlayers("PNum Name\n00: -Server-\n12: ace: mcnasty\n");
-    expect(parsed!.players[1]).toEqual({ slot: 12, name: "ace: mcnasty" });
+    const parsed = parsePlayers("PNum Name\n00: -Server-\n12: dusty: rook\n");
+    expect(parsed!.players[1]).toEqual({ slot: 12, name: "dusty: rook" });
   });
 
   it("skips unsolicited lines inside the reply", () => {

@@ -11,8 +11,8 @@ describe("parseConsoleLine", () => {
       "*Zed[BOT] has joined the Hyper Anarchy!",
       "*Zed[BOT] has joined the Red Team",
       "*Hawk[BOT] Has Joined The Blue Team",
-      "*stvLinux has joined the Hoard",
-      "*ace mcnasty has joined the game",
+      "*Kestrel has joined the Hoard",
+      "*dusty rook has joined the game",
     ];
     expect(lines.map((l) => parseConsoleLine(l))).toEqual([
       { kind: "join", name: "Alpha[BOT]" },
@@ -20,8 +20,8 @@ describe("parseConsoleLine", () => {
       { kind: "join", name: "Zed[BOT]" },
       { kind: "join", name: "Zed[BOT]" },
       { kind: "join", name: "Hawk[BOT]" },
-      { kind: "join", name: "stvLinux" },
-      { kind: "join", name: "ace mcnasty" },
+      { kind: "join", name: "Kestrel" },
+      { kind: "join", name: "dusty rook" },
     ]);
   });
 
@@ -32,8 +32,8 @@ describe("parseConsoleLine", () => {
   });
 
   it("reads both leave lines", () => {
-    expect(parseConsoleLine("*stvLinux has left the game")).toEqual({ kind: "leave", name: "stvLinux", how: "left" });
-    expect(parseConsoleLine("*stvLinux disconnected!")).toEqual({ kind: "leave", name: "stvLinux", how: "dropped" });
+    expect(parseConsoleLine("*Kestrel has left the game")).toEqual({ kind: "leave", name: "Kestrel", how: "left" });
+    expect(parseConsoleLine("*Kestrel disconnected!")).toEqual({ kind: "leave", name: "Kestrel", how: "dropped" });
   });
 
   it("reads DMFC's kick and ban lines", () => {
@@ -65,9 +65,9 @@ describe("parseConsoleLine", () => {
   });
 
   it("reads chat, keeping the text whole (colons and all)", () => {
-    expect(parseConsoleLine("*stvLinux says: gg: well played")).toEqual({
+    expect(parseConsoleLine("*Kestrel says: gg: well played")).toEqual({
       kind: "chat",
-      name: "stvLinux",
+      name: "Kestrel",
       text: "gg: well played",
     });
   });
@@ -180,7 +180,7 @@ describe("isBotName", () => {
     expect(isBotName("[BOT] Reaper")).toBe(true);
     expect(isBotName("Viper [BOT]")).toBe(true);
     expect(isBotName("[BOT]Hunter")).toBe(false);
-    expect(isBotName("stvLinux")).toBe(false);
+    expect(isBotName("Kestrel")).toBe(false);
   });
 });
 

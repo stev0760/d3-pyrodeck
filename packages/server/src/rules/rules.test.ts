@@ -15,8 +15,8 @@ const ON = { ...DEFAULT_PLAYER_RULES.nickname, enabled: true };
 
 describe("checkNickname", () => {
   it("passes ordinary names, and everything while off", () => {
-    expect(checkNickname("stvLinux", ON)).toEqual({ ok: true });
-    expect(checkNickname("ace mcnasty", ON)).toEqual({ ok: true });
+    expect(checkNickname("Kestrel", ON)).toEqual({ ok: true });
+    expect(checkNickname("dusty rook", ON)).toEqual({ ok: true });
     expect(checkNickname("", DEFAULT_PLAYER_RULES.nickname)).toEqual({ ok: true });
   });
 
