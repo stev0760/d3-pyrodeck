@@ -1364,6 +1364,24 @@ describe("PlaylistManager — levels in an entry", () => {
     expect(r.rotated.map((e) => e.label)).toEqual(["Pillars"]);
   });
 
+  it("a mission whose last level branches back still ends the entry, with no 'Mission over.'", async () => {
+    // Stock missions such as Dementia and Fury give their last level BRANCH 1: the server loads level 1 again as an
+    // ordinary level change and never prints "Mission over.".
+    const r = await levelsRig([
+      { label: "Fury", missionName: "fury.mn3" },
+      { label: "Pillars", missionName: "pillars.mn3" },
+    ]);
+    r.open("Taurus.d3l");
+    r.end();
+    r.open("Paranoia.d3l");
+    expect(r.rotated).toEqual([]);
+
+    r.end();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Pillars"]);
+    r.open("TheCore.d3l");
+    expect(r.rotated.map((e) => e.label)).toEqual(["Pillars"]);
+  });
+
   it("counts the level from the entry's first when the mission cannot be read", async () => {
     const r = await levelsRig([
       { label: "Custom 2-3", missionName: "custom.mn3", startingLevel: 2, endLevel: 3 },
