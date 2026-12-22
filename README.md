@@ -63,14 +63,14 @@ also run by hand on Windows; 0.6.0 itself has not been run on Windows yet.
 To check a download, put `SHA256SUMS.txt` from the same release in the same directory, then:
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS.txt        # Linux: "pyrodeck-v0.6.2-linux-x64.tar.gz: OK"
+sha256sum --check --ignore-missing SHA256SUMS.txt        # Linux: "pyrodeck-v0.6.3-linux-x64.tar.gz: OK"
 shasum -a 256 --check --ignore-missing SHA256SUMS.txt    # macOS
 ```
 
 On Windows, in PowerShell, compare the hash with the package's line in `SHA256SUMS.txt`:
 
 ```powershell
-(Get-FileHash .\pyrodeck-v0.6.2-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\pyrodeck-v0.6.3-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
 ```
 
 A mismatch, or `FAILED`, means the file is not the one the workflow built: download it again, and do not run it.

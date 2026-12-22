@@ -2,6 +2,32 @@
 
 All notable changes to D3 Pyrodeck are documented here.
 
+## [0.6.3] - 2026-12-22
+
+Fixes for a playlist activated on a running server, a server restarted by hand while a playlist is active, the
+mission mode check, and a server launched before the last one had exited.
+
+### Fixed
+- **A playlist activated on a running server could skip its first entry.** With voting on, the vote offered the
+  entries after the first, and with no votes the first rotation went to the second entry. The first entry is now the
+  vote's first option.
+- **A playlist activated on a running server never started on some missions.** Pyrodeck waited for "Mission over.",
+  which a mission whose last level loops back to its first never prints. The first entry now loads when the current
+  level ends, on any mission. If that entry cannot be loaded, the playlist starts at the next one.
+- **A Stop and Start by hand kept the stopped server's vote.** The old vote could open on the wrong level of the new
+  server, and the rotation then skipped an entry. A stop now drops the vote and the "Game ending" lines, and a vote
+  that is dropped leaves the rotation where it was.
+- **A server restarted by hand, or relaunched after a crash, could come back on the wrong level.** An entry
+  reached by a level change inside the running mission left the config at the earlier entry's level. With a
+  playlist active, every launch now writes the running entry's mission and first level to the config first.
+- **The mode check disagreed with the game on some missions.** Pyrodeck read a mission's KEYWORDS line differently
+  from the game, so it allowed a few missions in modes the game refuses and refused a few the game accepts. It now
+  reads the line the way the game does.
+- **A server could be launched beside one that had not exited.** A stop returned two seconds after SIGKILL whether or
+  not the process was gone, and a restart then launched a second server on the same ports. Start is now refused
+  while a server is still stopping, and a playlist restart waits up to 60 seconds for the old process, then pauses
+  the playlist instead of launching.
+
 ## [0.6.2] - 2026-12-08
 
 A playlist entry can play one level or a range of levels of a mission.
