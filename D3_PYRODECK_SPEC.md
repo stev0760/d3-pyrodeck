@@ -1369,7 +1369,9 @@ modes it supports and at how many teams — ending launch-and-pray mission selec
 author-declared text metadata inside the `.mn3`; the scan is a faithful port of the engine's own
 mission filter (`Descent3/Mission.cpp: MissionGetKeywords()`), so Pyrodeck's answer is exactly as
 trustworthy as the game's own mission list. Reference prototype: `tools/mn3info.py` in the engine
-fork (validated 2026-07-12 against a 102-mission library; the TS port matches it 1:1 on 111 missions).
+fork (validated 2026-07-12 against a 102-mission library; the TS port matched it 1:1 on 111 missions).
+From 0.6.3 the port reads a malformed `KEYWORDS` line the way the engine does (A.2, A.4; the cases are in
+`Mn3Scanner.test.ts`); the prototype does not.
 
 ### A.1 Container: .mn3 is a HOG2 archive
 
@@ -1389,10 +1391,13 @@ entry table, and the `.msn` blob — a few KB per file regardless of archive siz
 
 ### A.2 Mission metadata: the `.msn` text file
 
-Extract the entry whose name ends in `.msn` (case-insensitive). It is line-oriented text; parse
+Extract the entry named after the mission, `<name>.msn`, as the engine does (`d3_2.mn3` reads `d3.msn`);
+without one, the first entry whose name ends in `.msn`. It is line-oriented text; parse
 the first token of each line (whitespace-delimited, case-insensitive), remainder = operand:
 `NAME` (display name), `NUMLEVELS`, `MULTI`/`SINGLE`, `AUTHOR`/`DESCRIPTION`/`URL`, and
-`KEYWORDS` — **comma-separated compatibility tags, the payload**.
+`KEYWORDS` — **comma-separated compatibility tags, the payload**. As in the engine's `GetMissionInfo()`, only
+the lines before the first `LEVEL` line are read, a line is cut at 127 characters and an operand at 95, and of
+several `KEYWORDS` lines the last counts.
 
 ### A.3 Mode requirements (from `netgames/*/` `options->requirements`, verified in source)
 
@@ -1407,17 +1412,21 @@ the first token of each line (whitespace-delimited, case-insensitive), remainder
 
 ### A.4 Matching semantics (port of `MissionGetKeywords`, returns max teams or INCOMPATIBLE)
 
-1. Parse mission `KEYWORDS` into tags (comma-separated, trim, case-insensitive). A tag
-   `GOALS<n>` sets `goals = n` (last one wins).
+1. Split mission `KEYWORDS` on commas into at most 16 tags, nothing trimmed. A tag that starts with
+   `GOALS` in any case sets `goals = atoi(rest)` (last one wins): `GOALS2 ` and `GOALS 2` give 2, `GOALS`
+   and `GOALSPERTEAM` give 0, and ` GOALS2` with a leading space is no goals tag.
 2. For each mode-requirement token: `MINGOALS<n>` → set `goalsneeded = n`; `GOALPERTEAM` → set
-   `goal_per_team = true`; **any other token → INCOMPATIBLE unless it appears literally in the
-   mission tags** (this is how `ENTROPY`, `SPEC1`, `COOP` work).
+   `goal_per_team = true`; **any other token → INCOMPATIBLE unless a mission tag equals it but for
+   case** (this is how `ENTROPY`, `SPEC1`, `COOP` work; ` ENTROPY` with a leading space is not `ENTROPY`).
+   A mode with no requirements takes every mission.
 3. `teams = goal_per_team ? goals : MAX_NET_PLAYERS`; if `teams < goalsneeded` or
    `goals < goalsneeded` → INCOMPATIBLE; else compatible at up to `teams` teams.
 
-Tolerances (all observed in the validation library): lowercase keywords, author typos
-(`GOALSPERTEAM`), duplicate tokens, and custom tags (`inferno`, `ASSAULT`) — unknown mission tags
-are harmless and ignored, exactly as the engine ignores them. Missions with no `KEYWORDS` line
+Tolerances (all observed in the validation library): lowercase keywords, duplicate tokens, and
+custom tags (`inferno`, `ASSAULT`) — unknown mission tags are harmless and ignored, exactly as the
+engine ignores them. An author typo is not always harmless: `GOALSPERTEAM` starts with `GOALS`, so it
+sets the goal count to 0. The engine copies each tag into a 16-character row; a longer tag runs into
+the next row, and the port keeps that too. Missions with no `KEYWORDS` line
 are anarchy-class only. **Caveat:** tags are author-declared; a mislabeled mission lies to the
 game and to Pyrodeck equally.
 
