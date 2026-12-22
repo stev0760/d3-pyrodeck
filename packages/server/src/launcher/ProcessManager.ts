@@ -69,6 +69,21 @@ export interface ProcessStatus {
   adopted: boolean;
 }
 
+/**
+ * start() or adopt() while the last process has not exited yet (a stop still
+ * under way, or one that gave up waiting after SIGKILL): a new process would
+ * share its ports.
+ */
+export class ProcessStillRunningError extends Error {
+  constructor(readonly pid: number | null) {
+    super(
+      `The server's previous process${pid !== null ? ` (PID ${pid})` : ""} has not exited yet; ` +
+        "no new one is started beside it.",
+    );
+    this.name = "ProcessStillRunningError";
+  }
+}
+
 /** A server Pyrodeck launched before it restarted, to re-attach to. */
 export interface AdoptTarget {
   pid: number;
@@ -201,6 +216,7 @@ const TELNET_PROBE_INTERVAL_MS = 500;
 const TELNET_PROBE_TIMEOUT_MS = 60000;
 const GRACEFUL_QUIT_TIMEOUT_MS = 5000;
 const SIGTERM_TIMEOUT_MS = 3000;
+const SIGKILL_TIMEOUT_MS = 2000;
 // How long to wait for a port to be released by the kernel after the previous
 // D3 process exited. D3 doesn't use SO_REUSEADDR, so a restart that's too fast
 // causes InitDedicatedSocket to fail and the new server silently won't accept
@@ -318,7 +334,7 @@ export class ProcessManager extends EventEmitter {
    * `server.adopted`.
    */
   adopt(target: AdoptTarget): void {
-    if (this.isRunning()) throw new Error("Server is already running");
+    this.assertNoProcess();
     this.launchConfig = target.config;
     this.telnetReady = true;
     this.startReason = "manual";
@@ -370,10 +386,21 @@ export class ProcessManager extends EventEmitter {
     return this.status.state === "running" || this.status.state === "starting";
   }
 
+  /**
+   * Refuse a launch while this manager holds a process: one running or
+   * starting, or one stopped that has not exited yet (state "stopping").
+   */
+  private assertNoProcess(): void {
+    if (this.isRunning()) throw new Error("Server is already running");
+    if (this.child || this.adoptedProcess) throw new ProcessStillRunningError(this.status.pid);
+  }
+
+  /**
+   * Launch the server. Throws ProcessStillRunningError while the last process
+   * has not exited, "Server is already running" while one runs or starts.
+   */
   async start(config: LaunchConfig, reason: StartReason = "manual"): Promise<void> {
-    if (this.isRunning()) {
-      throw new Error("Server is already running");
-    }
+    this.assertNoProcess();
     try {
       await fs.promises.access(config.executablePath, process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK);
     } catch (err) {
@@ -381,6 +408,8 @@ export class ProcessManager extends EventEmitter {
         cause: err,
       });
     }
+    // Again after the wait: another start() may have begun meanwhile.
+    this.assertNoProcess();
 
     this.launchConfig = config;
     this.telnetReady = false;
@@ -540,11 +569,17 @@ export class ProcessManager extends EventEmitter {
    * SIGTERM, then SIGKILL. `kill` goes straight to SIGKILL, for a server that
    * no longer answers (a hung main loop never runs the quit, and the engine's
    * SIGTERM handler runs its shutdown code on that same stuck process).
+   *
+   * Resolves true once the process has exited (or when none runs). False when
+   * it is still there after the wait that follows SIGKILL: a process held in
+   * uninterruptible I/O dies only when the I/O completes. The state then stays
+   * "stopping" and start() refuses until its exit (the exit event, or the PID
+   * poll of a re-attached process) completes the stop as usual. A call while a
+   * stop is already under way waits for the exit as the last step does.
    */
-  async stop(reason: StopReason = "manual", options: { kill?: boolean } = {}): Promise<void> {
-    if ((!this.child && !this.adoptedProcess) || this.status.state === "stopped" || this.status.state === "stopping") {
-      return;
-    }
+  async stop(reason: StopReason = "manual", options: { kill?: boolean } = {}): Promise<boolean> {
+    if (!this.child && !this.adoptedProcess) return true;
+    if (this.status.state === "stopping") return this.waitForExit(SIGKILL_TIMEOUT_MS);
 
     this.stopReason = reason;
     this.setState("stopping");
@@ -558,22 +593,21 @@ export class ProcessManager extends EventEmitter {
           // Telnet quit failed, proceed to signals
         }
 
-        if (await this.waitForExit(GRACEFUL_QUIT_TIMEOUT_MS)) return;
+        if (await this.waitForExit(GRACEFUL_QUIT_TIMEOUT_MS)) return true;
       }
 
       // Step 2: SIGTERM
       if (this.processAlive()) {
         this.signal("SIGTERM");
-        if (await this.waitForExit(SIGTERM_TIMEOUT_MS)) return;
+        if (await this.waitForExit(SIGTERM_TIMEOUT_MS)) return true;
       }
     }
 
     // Step 3: SIGKILL. (child.killed turns true once SIGTERM is delivered,
     // even if the process ignores it, so test for an exit instead.)
-    if (this.processAlive()) {
-      this.signal("SIGKILL");
-      await this.waitForExit(2000);
-    }
+    if (!this.processAlive()) return true;
+    this.signal("SIGKILL");
+    return this.waitForExit(SIGKILL_TIMEOUT_MS);
   }
 
   private processAlive(): boolean {
@@ -908,7 +942,12 @@ export class ProcessManager extends EventEmitter {
     }, 300);
   }
 
-  private waitForExit(timeoutMs: number): Promise<boolean> {
+  /**
+   * Wait up to `timeoutMs` for the process to exit. True once it has (at once
+   * when none runs), false when it is still there. A restart waits here for a
+   * process whose stop gave up waiting (stop() resolved false).
+   */
+  waitForExit(timeoutMs: number): Promise<boolean> {
     return new Promise((resolve) => {
       if (this.adoptedProcess) {
         // Not our child: no exit event. Poll faster than the background check.

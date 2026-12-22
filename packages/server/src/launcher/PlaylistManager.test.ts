@@ -101,11 +101,11 @@ describe("PlaylistManager — rotation", () => {
     mgr.onStdoutChunk("Opening level 'b.d3l'...\n");
     expect(rotated).toHaveLength(0);
 
-    // Mission finally ends — stale winner was cleared, so default advancement
-    // from currentIndex=1 (set by tallyVotes) gives c.mn3
+    // Mission finally ends — the stale winner was cleared and the position put
+    // back where the vote found it (a.mn3), so default advancement gives b.mn3
     mgr.onStdoutChunk("Mission over.  Looping back to first level in mission file.\n");
     expect(rotated).toHaveLength(1);
-    expect(rotated[0].missionName).toBe("c.mn3");
+    expect(rotated[0].missionName).toBe("b.mn3");
   });
 
   it("mission end ('Ending level.' then 'Mission over.') keeps pendingWinner", async () => {
@@ -1620,6 +1620,52 @@ describe("PlaylistManager — the next entry in the same mission", () => {
   });
 });
 
+describe("PlaylistManager — the entry a launch starts", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is the entry serverStarting() takes: the running one, a rotation's; none without a playlist or before an activation loads", async () => {
+    expect((await makeManager()).entryForLaunch()).toBeNull();
+
+    const r = await levelsRig(
+      [furyLevel("Fury L1", 1), furyLevel("Fury L3", 3), { label: "Pillars", missionName: "pillars.mn3" }],
+      { launch: false },
+    );
+    // Activated with no server up: the config is the launch's to write (consumeInitialSync), not this.
+    expect(r.mgr.entryForLaunch()).toBeNull();
+    r.mgr.consumeInitialSync();
+    r.mgr.serverStarting();
+    expect(r.mgr.entryForLaunch()?.label).toBe("Fury L1");
+
+    // Fury L3 reached by a `$warp` in the same mission: a launch now starts Fury L3.
+    r.open("TheCore.d3l");
+    r.end();
+    r.open("HalfPipe.d3l");
+    await vi.advanceTimersByTimeAsync(3_000);
+    r.end();
+    r.open("InfernalBolt.d3l");
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", runningEntry: { label: "Fury L3" } });
+    expect(r.mgr.entryForLaunch()?.label).toBe("Fury L3");
+
+    // A restart into Pillars under way, then paused after it failed: Pillars.
+    r.end();
+    expect(r.mgr.getStatus().status).toBe("restarting");
+    expect(r.mgr.entryForLaunch()?.label).toBe("Pillars");
+    r.mgr.pause("The restart failed.");
+    expect(r.mgr.entryForLaunch()?.label).toBe("Pillars");
+    r.mgr.serverStarting();
+    expect(r.mgr.getStatus().runningEntry?.label).toBe("Pillars");
+
+    r.mgr.deactivate();
+    expect(r.mgr.entryForLaunch()).toBeNull();
+  });
+});
+
 describe("PlaylistManager — Stay and late votes", () => {
   const voting = { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 1 };
 
@@ -1969,5 +2015,372 @@ describe("PlaylistManager — a hold's wait across a console login", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("PlaylistManager — activated on a running server", () => {
+  const voting = { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 2 };
+  const oneMinuteLeft = "Time Left: 1:00\nTime Limit: 5 minutes\nGoal: None\n";
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  for (const mode of ["sequential", "shuffle", "weighted"] as const) {
+    it(`${mode}: the vote offers the first entry first, so a vote nobody casts starts the playlist there`, async () => {
+      const mgr = await makeManager();
+      const pl = await mgr.create("p", mode, sampleEntries);
+      await mgr.update(pl.id, { holdSeconds: 0, voting });
+      await mgr.activate(pl.id);
+      const rotated: PlaylistEntry[] = [];
+      mgr.on("rotate", (e: PlaylistEntry) => rotated.push(e));
+
+      mgr.parseAndAnchorFromNetgameinfo(oneMinuteLeft);
+      const options = mgr.getStatus().voteOptions;
+      expect(options[0].label).toBe("Mission A");
+      expect(options).toHaveLength(2);
+      expect(new Set(options.map((o) => o.id)).size).toBe(2);
+      expect(mgr.getStatus().voteStayId).toBeNull();
+      await vi.advanceTimersByTimeAsync(30_000); // the vote closes with no votes
+
+      mgr.onStdoutChunk("Ending level.\n");
+      mgr.onStdoutChunk("Mission over.  Looping back to first level in mission file.\n");
+      expect(rotated.map((e) => e.label)).toEqual(["Mission A"]);
+    });
+  }
+
+  it("the first level end loads the first entry, with no 'Mission over.' (a mission whose last level branches back)", async () => {
+    const r = await levelsRig(sampleEntries, { launch: false });
+    r.end();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A"]);
+    expect(r.mgr.getStatus().status).toBe("restarting");
+    for (const file of FURY_LEVELS) {
+      r.open(file);
+      r.end();
+    }
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A"]);
+  });
+
+  it("a 'Mission over.' after that level end does not rotate a second time", async () => {
+    const r = await levelsRig(sampleEntries, { launch: false });
+    r.end();
+    r.missionOver();
+    r.open("TheCore.d3l");
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A"]);
+    r.mgr.markRotationComplete();
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", runningEntry: { label: "Mission A" } });
+  });
+
+  it("a vote still open at that level end is tallied, and its first option wins with no votes", async () => {
+    const r = await levelsRig(sampleEntries, { launch: false, voting });
+    r.mgr.parseAndAnchorFromNetgameinfo(oneMinuteLeft);
+    expect(r.mgr.getStatus().status).toBe("voting");
+    r.end();
+    r.open("HalfPipe.d3l");
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A"]);
+  });
+
+  it("with a human on, the rotation at that level end holds first", async () => {
+    const r = await levelsRig(sampleEntries, { launch: false, hold: 30, humans: ["Pilot42"] });
+    r.end();
+    expect(r.mgr.getStatus()).toMatchObject({ status: "holding", holdEntry: { label: "Mission A" } });
+    r.missionOver();
+    r.open("TheCore.d3l");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(r.sent).toEqual(["$wait on"]);
+    r.mgr.onStdoutChunk("*Pilot42 has joined the Anarchy\n");
+    expect(r.says()[0]).toContain("The server restarts in 30 seconds for Mission A.");
+    expect(r.rotated).toEqual([]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A"]);
+  });
+
+  it("activated with no server running, the launch loads the first entry and a level end does not rotate", async () => {
+    const r = await levelsRig(sampleEntries); // consumeInitialSync, as the launch does
+    r.open("a.d3l");
+    r.end();
+    r.open("a2.d3l");
+    expect(r.rotated).toEqual([]);
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", runningEntry: { label: "Mission A" } });
+  });
+});
+
+describe("PlaylistManager — a vote thrown away", () => {
+  const voting = { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 2 };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("a level change inside the entry leaves the position where the vote found it", async () => {
+    const mgr = await makeManager();
+    const pl = await mgr.create("p", "sequential", [
+      { label: "Mission A", missionName: "a.mn3", startingLevel: 1, endLevel: 2 },
+      { label: "Mission B", missionName: "b.mn3" },
+      { label: "Mission C", missionName: "c.mn3" },
+    ]);
+    await mgr.update(pl.id, { holdSeconds: 0, voting });
+    await mgr.activate(pl.id);
+    mgr.consumeInitialSync(); // launched into Mission A; the level number is not known, so a vote runs on every level
+    const rotated: PlaylistEntry[] = [];
+    mgr.on("rotate", (e: PlaylistEntry) => rotated.push(e));
+
+    mgr.parseAndAnchorFromNetgameinfo("Time Left: 1:00\nTime Limit: 5 minutes\nGoal: None\n");
+    expect(mgr.getStatus().voteOptions.map((o) => o.label)).toEqual(["Mission B", "Mission C", "Mission A"]);
+    mgr.onStdoutChunk("*Pilot42 says: 2\n");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(mgr.getStatus().currentEntry?.label).toBe("Mission C"); // the winner comes next
+
+    mgr.onStdoutChunk("Ending level.\n");
+    mgr.onStdoutChunk("Opening level 'a2.d3l'...\n");
+    expect(rotated).toEqual([]);
+    expect(mgr.getStatus()).toMatchObject({ currentIndex: 0, currentEntry: { label: "Mission A" } });
+
+    mgr.onStdoutChunk("Mission over.  Looping back to first level in mission file.\n");
+    expect(rotated.map((e) => e.label)).toEqual(["Mission B"]);
+  });
+});
+
+describe("PlaylistManager — a server process stopped and started", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** The server instance's side of a stop by hand: the hold or switch is called off, the console goes, the process stops. */
+  function stopByHand(r: LevelsRig): void {
+    r.mgr.cancelHold();
+    r.mgr.sendCommandFn = null;
+    r.mgr.clearCurrentLevel();
+  }
+
+  /** A console (the rig's) that answers `$netgameinfo` with `reply`. */
+  function answerNetgameinfo(r: LevelsRig, reply: string): void {
+    r.mgr.sendCommandFn = async (cmd: string) => {
+      r.sent.push(cmd);
+      return cmd === "$netgameinfo" ? reply : cmd === "$players" ? playersReply(r.listed) : "";
+    };
+  }
+
+  it("by hand, mid-level: the old process's vote timer opens no vote, and the next vote offers the entries after the running one", async () => {
+    const r = await levelsRig(
+      [
+        furyLevel("Fury 3-5", 3, 5),
+        { label: "Pillars", missionName: "pillars.mn3" },
+        { label: "Mission B", missionName: "b.mn3" },
+        { label: "Mission C", missionName: "c.mn3" },
+      ],
+      { voting: { enabled: true, preAnnounceSeconds: 120, voteOpenSeconds: 60, optionCount: 2 }, launch: false },
+    );
+    const announced: string[][] = [];
+    r.mgr.on("voteAnnounce", (options: PlaylistEntry[]) => announced.push(options.map((o) => o.label)));
+    answerNetgameinfo(r, "Time Left: 3:00\nTime Limit: 10 minutes\nGoal: None\n");
+    r.open("Bedlam.d3l");
+    await vi.advanceTimersByTimeAsync(5_000); // anchored: a vote in 60 s
+    await vi.advanceTimersByTimeAsync(9_000);
+
+    stopByHand(r);
+    expect(r.mgr.getStatus().gameEndAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(r.mgr.consumeInitialSync()?.label).toBe("Fury 3-5");
+    r.mgr.serverStarting();
+    const sentBefore = r.sent.length;
+    answerNetgameinfo(r, "Time Left: 10:00\nTime Limit: 10 minutes\nGoal: None\n");
+    r.open("InfernalBolt.d3l");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(r.sent.slice(sentBefore)).toEqual(["$netgameinfo"]); // the new process's first level queries again
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(announced).toEqual([]);
+    expect(r.mgr.getStatus().status).toBe("active");
+
+    r.end();
+    r.open("Insomniac.d3l");
+    r.end();
+    r.open("Taurus.d3l");
+    expect(r.mgr.getStatus().levelNumber).toBe(5);
+    await vi.advanceTimersByTimeAsync(5_000 + 480_000);
+    expect(announced).toEqual([["Pillars", "Mission B", "Fury 3-5"]]);
+  });
+
+  it("by hand after a vote closed while an activation was pending: the launch loads the first entry", async () => {
+    const r = await levelsRig(sampleEntries, {
+      voting: { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 2 },
+      launch: false,
+    });
+    r.mgr.parseAndAnchorFromNetgameinfo("Time Left: 1:00\nTime Limit: 5 minutes\nGoal: None\n");
+    r.mgr.onStdoutChunk("*Pilot42 says: 2\n");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.mgr.getStatus().currentEntry?.label).not.toBe("Mission A");
+
+    stopByHand(r);
+    expect(r.mgr.getStatus().currentEntry?.label).toBe("Mission A");
+    expect(r.mgr.consumeInitialSync()?.label).toBe("Mission A");
+    r.mgr.serverStarting();
+    r.mgr.onStdoutChunk("*Pilot42 says: 1\n"); // the vote was thrown away: nothing to reply
+    expect(r.says().filter((c) => c.startsWith("say Vote closed"))).toEqual([]);
+  });
+
+  it("a crash during the hold keeps the hold, and the rotation goes on", async () => {
+    const r = await levelsRig(sampleEntries, { hold: 30, humans: ["Pilot42"] });
+    r.missionOver();
+    r.open("a.d3l");
+    await vi.advanceTimersByTimeAsync(3_000);
+    r.mgr.onStdoutChunk("*Pilot42 has joined the Anarchy\n");
+    r.mgr.clearCurrentLevel();
+    r.mgr.serverStarting(); // the supervisor's relaunch
+    expect(r.mgr.getStatus()).toMatchObject({ status: "holding", holdEntry: { label: "Mission B" } });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission B"]);
+  });
+
+  it("a rotation's own stop and start completes as before, after a vote", async () => {
+    const r = await levelsRig(sampleEntries, {
+      voting: { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 2 },
+    });
+    answerNetgameinfo(r, "Time Left: 1:00\nTime Limit: 5 minutes\nGoal: None\n");
+    r.open("a.d3l");
+    await vi.advanceTimersByTimeAsync(5_000); // anchored: the vote opens
+    expect(r.mgr.getStatus().voteOptions.map((o) => o.label)).toEqual(["Mission B", "Mission C", "Mission A"]);
+    r.mgr.onStdoutChunk("*Pilot42 says: 2\n");
+    await vi.advanceTimersByTimeAsync(30_000);
+    r.end();
+    r.missionOver();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission C"]);
+
+    r.mgr.sendCommandFn = null;
+    r.mgr.clearCurrentLevel(); // the launcher stops the old process
+    expect(r.mgr.getStatus()).toMatchObject({ status: "restarting", currentEntry: { label: "Mission C" } });
+    r.mgr.serverStarting(); // and starts the new one
+    expect(r.mgr.getStatus()).toMatchObject({ status: "restarting", runningEntry: { label: "Mission C" } });
+    r.open("c.d3l");
+    r.mgr.markRotationComplete();
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", currentEntry: { label: "Mission C" }, levelNumber: 1 });
+
+    r.missionOver();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission C", "Mission A"]);
+  });
+});
+
+describe("PlaylistManager — a rotation the launcher skips", () => {
+  const oneMinuteLeft = "Time Left: 1:00\nTime Limit: 5 minutes\nGoal: None\n";
+  const realSetImmediate = setImmediate;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("activated on a running server and the first entry skipped: the next level end loads the entry after it", async () => {
+    const r = await levelsRig(sampleEntries, { launch: false });
+    r.end();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A"]);
+    r.mgr.rotationSkipped(); // e.g. Mission A does not support the profile's game type
+    expect(r.mgr.getStatus()).toMatchObject({ status: "active", currentEntry: { label: "Mission B" }, runningEntry: null });
+
+    r.open("HalfPipe.d3l");
+    r.end();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A", "Mission B"]);
+  });
+
+  it("a vote before that level end offers the entry after the skipped one first, and with no votes loads it", async () => {
+    const r = await levelsRig(sampleEntries, {
+      launch: false,
+      voting: { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 3 },
+    });
+    r.end();
+    r.mgr.rotationSkipped();
+    r.open("HalfPipe.d3l");
+    r.mgr.parseAndAnchorFromNetgameinfo(oneMinuteLeft);
+    expect(r.mgr.getStatus().voteOptions.map((o) => o.label)).toEqual(["Mission B", "Mission C", "Mission A"]);
+    expect(r.mgr.getStatus().voteStayId).toBeNull();
+    await vi.advanceTimersByTimeAsync(30_000); // closes with no votes
+
+    r.end();
+    r.open("TheCore.d3l");
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission A", "Mission B"]);
+  });
+
+  it("a one-entry playlist whose entry is always skipped offers it once per level end, and no more", async () => {
+    const r = await levelsRig([{ label: "Only", missionName: "only.mn3" }], { launch: false });
+    r.end();
+    r.mgr.rotationSkipped();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(r.rotated.map((e) => e.label)).toEqual(["Only"]);
+    r.open("HalfPipe.d3l");
+    r.end();
+    r.mgr.rotationSkipped();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Only", "Only"]);
+    expect(r.mgr.getStatus().status).toBe("active");
+  });
+
+  it("is saved as an activation: a restarted Pyrodeck loads that entry at the next level end, or at the next launch", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pl-test-"));
+    const r = await levelsRig(sampleEntries, { launch: false, dir });
+    r.end();
+    r.mgr.rotationSkipped();
+    const statePath = path.join(dir, "playlist-state.json");
+    // The state is written in the background; the clock is fake, so wait a bounded number of turns.
+    let state: { currentIndex?: number; pending?: { kind?: string } | null } = {};
+    for (let turn = 0; turn < 500 && !(state.currentIndex === 1 && state.pending?.kind === "activation"); turn++) {
+      await new Promise<void>((res) => realSetImmediate(res));
+      state = JSON.parse(await fs.readFile(statePath, "utf-8").catch(() => "{}"));
+    }
+    expect(state).toMatchObject({ currentIndex: 1, pending: { kind: "activation" }, runningEntryId: null });
+    r.mgr.removeAllListeners();
+
+    const reattachedTo = new PlaylistManager(dir);
+    await reattachedTo.restoreState();
+    const rotated: PlaylistEntry[] = [];
+    reattachedTo.on("rotate", (e: PlaylistEntry) => rotated.push(e));
+    expect(reattachedTo.reattached(new Date(Date.now() - 3_600_000))).toBe(false);
+    expect(reattachedTo.rotationToResume()).toBeNull();
+    reattachedTo.onStdoutChunk("Ending level.\n");
+    expect(rotated.map((e) => e.label)).toEqual(["Mission B"]);
+
+    const launched = new PlaylistManager(dir);
+    await launched.restoreState();
+    expect(launched.resumeRotation()).toBe(false);
+    expect(launched.consumeInitialSync()?.label).toBe("Mission B");
+  });
+
+  it("with a known running entry a skip is unchanged: the position stays on the skipped entry and the next entry end goes past it", async () => {
+    const r = await levelsRig(sampleEntries, {
+      voting: { enabled: true, preAnnounceSeconds: 60, voteOpenSeconds: 30, optionCount: 3 },
+    });
+    r.missionOver();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission B"]);
+    r.mgr.rotationSkipped();
+    expect(r.mgr.getStatus()).toMatchObject({
+      status: "active",
+      currentEntry: { label: "Mission B" },
+      runningEntry: { label: "Mission A" },
+    });
+
+    r.end();
+    r.open("a2.d3l");
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission B"]); // a level change inside the entry
+    r.mgr.parseAndAnchorFromNetgameinfo(oneMinuteLeft);
+    expect(r.mgr.getStatus().voteOptions.map((o) => o.label)).toEqual(["Mission C", "Mission A"]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    r.missionOver();
+    expect(r.rotated.map((e) => e.label)).toEqual(["Mission B", "Mission C"]);
   });
 });

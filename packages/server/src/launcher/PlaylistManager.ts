@@ -228,7 +228,8 @@ export class PlaylistManager extends EventEmitter {
   /**
    * True after activate() until the playlist's current entry has been applied
    * to a server (either via pre-launch config write or first rotation).
-   * Prevents the first "Ending level." from skipping entry[0].
+   * Meanwhile the first "Ending level." loads that entry instead of skipping it
+   * (entryEndsHere), and a vote offers it first (buildVoteOptions).
    */
   private needsInitialSync = false;
 
@@ -286,8 +287,12 @@ export class PlaylistManager extends EventEmitter {
    * Winner selected by a vote that closed BEFORE the level ended. We hold this
    * until "Ending level." fires so the rotation doesn't cut the level short.
    * Cleared on rotate, activate/deactivate, and when a new vote opens.
+   * A vote thrown away without a rotation (dropClosedVote: a level change
+   * inside the entry, a server process stopped or started) puts the position
+   * back to indexBeforeVote, where the vote found it.
    */
   private pendingWinner: PlaylistEntry | null = null;
+  private indexBeforeVote: number | null = null;
 
   // The hold (see Playlist.holdSeconds). holdEntry is the mission the hold ends in; holdEndsAt is set once the
   // countdown runs (null while waiting for the loop-back level, then for a human to be back in it:
@@ -498,11 +503,13 @@ export class PlaylistManager extends EventEmitter {
 
   /**
    * Activate a playlist. The next time the current level ends, the manager
-   * will rotate to the first entry and trigger a server restart.
+   * will rotate to the first entry and trigger a server restart, whether or
+   * not the mission ends there. A vote before that offers the first entry
+   * first, so it is the one loaded when nobody votes.
    *
    * Does NOT restart the server immediately — the current level plays out.
-   * If the server is not yet running when activating, the rotation will begin
-   * once the first "Ending level." signal is received.
+   * If the server is not running when activating, the next launch writes the
+   * first entry into its config (consumeInitialSync()).
    */
   async activate(id: string): Promise<void> {
     const playlist = await this.read(id);
@@ -521,6 +528,7 @@ export class PlaylistManager extends EventEmitter {
     this.pendingSince = Date.now();
     this.restoredRotation = null;
     this.pendingWinner = null;
+    this.indexBeforeVote = null;
     this.closedVote = null;
     this.pausedReason = null;
     this.pausedAt = null;
@@ -558,6 +566,7 @@ export class PlaylistManager extends EventEmitter {
     this.pendingSince = null;
     this.restoredRotation = null;
     this.pendingWinner = null;
+    this.indexBeforeVote = null;
     this.closedVote = null;
     this.running = null;
     this.pausedReason = null;
@@ -620,6 +629,7 @@ export class PlaylistManager extends EventEmitter {
     this.pausedReason = reason;
     this.pausedAt = Date.now();
     this.pendingWinner = null;
+    this.indexBeforeVote = null;
     this.clearTimers();
     this.gameEndAt = null;
     this.emitTimerUpdate();
@@ -687,10 +697,11 @@ export class PlaylistManager extends EventEmitter {
     return this.currentLevel;
   }
 
-  /** Forget the loaded level (call when the server process stops). */
+  /** Forget the loaded level and the old process's game clock (call when the server process stops). */
   clearCurrentLevel(): void {
     this.currentLevel = null;
     this.levelNumber = null;
+    this.processChanged();
   }
 
   /**
@@ -701,15 +712,59 @@ export class PlaylistManager extends EventEmitter {
   serverStarting(): void {
     this.currentLevel = null;
     this.levelNumber = null;
-    const entries = this.activePlaylist?.entries;
-    const rotated = this.status === "restarting" || this.status === "paused";
-    const entry = rotated ? entries?.[this.currentIndex] : (this.runningEntry() ?? entries?.[this.currentIndex]);
+    // A line the old process left unfinished ("Ending level." has no newline) must not join the new one's first.
+    this.stdoutLineBuffer = "";
+    this.processChanged();
+    const entry = this.launchEntry();
     if (!entry) {
       this.expectedLevel = null;
       return;
     }
     if (!this.needsInitialSync) this.setRunning(entry);
     this.expectedLevel = firstLevelOf(entry, this.levelCountFor(entry.missionName));
+  }
+
+  /**
+   * The entry a server process spawned now is taken to run from its first level (serverStarting()), for the launcher
+   * to write into the config before a launch that is not a rotation's: a `$warp` into another entry of the same
+   * mission leaves the config at the earlier entry's level. Null with no playlist, and while an activation is pending:
+   * the server then runs the mission its config names until consumeInitialSync() or a level end loads the entry.
+   */
+  entryForLaunch(): PlaylistEntry | null {
+    return this.needsInitialSync ? null : this.launchEntry();
+  }
+
+  /** A rotation's entry (restarting, or paused after its restart failed), else the running one. */
+  private launchEntry(): PlaylistEntry | null {
+    const entries = this.activePlaylist?.entries;
+    const rotated = this.status === "restarting" || this.status === "paused";
+    return (rotated ? entries?.[this.currentIndex] : (this.runningEntry() ?? entries?.[this.currentIndex])) ?? null;
+  }
+
+  /**
+   * A server process stopped, or a new one is starting: what ran on the old process's game clock is void. That is the
+   * vote (scheduled, open, or closed and waiting for the level end, whose move of the position is undone), the "Game
+   * ending" lines, a level end not yet told apart, the re-anchor and the game end. The new process's first level
+   * queries `$netgameinfo` again: a new process has a new text buffer (see cachedTimeLimitSec). The position, the
+   * running entry, a pending activation and a rotation under way (its restart, a hold, a switch) are kept.
+   */
+  private processChanged(): void {
+    this.clearAnnounceTimers();
+    this.cancelLevelEndWindow();
+    if (this.reanchorTimer) {
+      clearTimeout(this.reanchorTimer);
+      this.reanchorTimer = null;
+    }
+    this.requeryOnNextLevel = true;
+    // A rotation under way has no vote left; its winner stays for the late-vote reply (onLateVote).
+    if (this.status === "active" || this.status === "voting") {
+      this.clearVoteTimers();
+      this.dropClosedVote();
+    }
+    if (this.gameEndAt !== null) {
+      this.gameEndAt = null;
+      this.emitTimerUpdate();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1014,15 +1069,23 @@ export class PlaylistManager extends EventEmitter {
    * Mid-mission level transition ("Ending level." without "Mission over.") that
    * does not end the running entry. D3 is advancing to the next level within
    * the same mission — do NOT rotate. Clear any stale vote/pendingWinner state
-   * so the next level gets a fresh window.
+   * so the next level gets a fresh window, and leave the position where the
+   * vote found it.
    */
   private onLevelEnd(): void {
     this.clearAnnounceTimers();
     if (!this.activePlaylist || this.status !== "active" && this.status !== "voting") return;
 
+    this.dropClosedVote();
+    this.clearVoteTimers();
+  }
+
+  /** Throw away a closed vote that has not rotated: its winner, its late-vote reply, and its move of the position. */
+  private dropClosedVote(): void {
+    if (this.pendingWinner && this.indexBeforeVote !== null) this.currentIndex = this.indexBeforeVote;
+    this.indexBeforeVote = null;
     this.pendingWinner = null;
     this.closedVote = null;
-    this.clearVoteTimers();
   }
 
   /** Mission complete ("Mission over.  Looping back to first level..."): the running entry is over. */
@@ -1065,6 +1128,7 @@ export class PlaylistManager extends EventEmitter {
 
     this.status = "restarting";
     this.clearTimers();
+    this.indexBeforeVote = null; // a vote's move of the position stands: it led here
 
     let next: PlaylistEntry;
     if (entry) {
@@ -1200,9 +1264,14 @@ export class PlaylistManager extends EventEmitter {
     return last === null || this.levelNumber >= last;
   }
 
-  /** "Ending level." ends the running entry: the server is on its last level, as far as is known. */
+  /**
+   * "Ending level." ends the running entry: the server is on its last level, as far as is known. While an activation
+   * is pending it ends the level the server is on, whatever its mission: some missions never print "Mission over."
+   * (their last level branches back to the first), so the entry is loaded at the first level end.
+   */
   private entryEndsHere(): boolean {
     if (!this.activePlaylist || this.status !== "active" && this.status !== "voting") return false;
+    if (this.needsInitialSync) return true;
     if (this.levelNumber === null) return false;
     const last = this.runningLastLevel();
     return last !== null && this.levelNumber >= last;
@@ -1594,11 +1663,19 @@ export class PlaylistManager extends EventEmitter {
   /**
    * The launcher called a rotation off before stopping the server (an incompatible entry, a missing path): the
    * current mission keeps running, so let the held players go. The entry the server ran stays the running one.
+   * When no running entry is known (the rotation was to take the server over: an activation's, or one resumed after
+   * a Pyrodeck restart), the playlist goes on taking it over from the entry after the skipped one, by the mode's
+   * rule: as after an activation, the next level end or the next launch loads it.
    */
   rotationSkipped(): void {
     this.releaseWait();
     if (this.status === "restarting") {
       this.status = "active";
+      if (this.running === null && this.activePlaylist) {
+        this.advanceAndGetEntry();
+        this.needsInitialSync = true;
+        this.closedVote = null; // the vote's winner is not the next entry any more
+      }
       this.saveState().catch(() => {});
       this.emitTimerUpdate();
     }
@@ -1629,7 +1706,7 @@ export class PlaylistManager extends EventEmitter {
    *   may be held, so the restart into the entry happens now, without a second hold. Returns true then.
    * - a switch inside the mission: the server may be held on another level of it, so it is sent to the entry's first
    *   level now (`$warp`) and let go once that level opens. Returns true then.
-   * - an activation: nothing to do; the server's mission end loads the entry, as without the restart.
+   * - an activation: nothing to do; the server's next level end loads the entry, as without the restart.
    */
   reattached(startedAt: Date): boolean {
     const kind = this.restoredRotation;
@@ -1722,14 +1799,13 @@ export class PlaylistManager extends EventEmitter {
   private openVoting(closeAfterMs: number): void {
     if (!this.activePlaylist || this.status !== "active") return;
 
+    // Stale winner from a prior vote (e.g. after $settimelimit re-opens voting)
+    // must not survive into the new round, nor its move of the position.
+    this.dropClosedVote();
     this.status = "voting";
     this.votes.clear();
     this.voteOptions = this.buildVoteOptions();
     this.voteDeadline = Date.now() + closeAfterMs;
-    // Stale winner from a prior vote (e.g. after $settimelimit re-opens voting)
-    // must not survive into the new round.
-    this.pendingWinner = null;
-    this.closedVote = null;
 
     this.emit("voteAnnounce", this.voteOptions, closeAfterMs, this.voteStayId);
 
@@ -1796,6 +1872,7 @@ export class PlaylistManager extends EventEmitter {
     this.emit("voteResult", winner, counts, winner.id === stayId);
 
     // Set currentIndex to the winner so the next natural advance moves past it.
+    const indexBefore = this.currentIndex;
     const entryIdx = this.activePlaylist.entries.findIndex((e) => e.id === winner.id);
     if (entryIdx !== -1) {
       this.currentIndex = entryIdx;
@@ -1804,20 +1881,25 @@ export class PlaylistManager extends EventEmitter {
     if (rotateNow) {
       this.triggerRotate(winner);
     } else {
-      // Defer rotation until the level actually ends.
+      // Defer rotation until the level actually ends. A level end that does not rotate puts the position back.
       this.pendingWinner = winner;
+      this.indexBeforeVote = indexBefore;
     }
   }
 
   /**
    * Build the vote options list — pick up to `optionCount` upcoming missions
    * (excluding the current one), then the running entry as one more option,
-   * "Stay on X" (voteStayId), when the server runs a known entry.
+   * "Stay on X" (voteStayId), when the server runs a known entry. While an
+   * activation is pending the server's mission is not known, so there is no
+   * "Stay": the entry the playlist starts with is the first option, so that a
+   * vote nobody casts starts the playlist there, and the others follow.
    */
   private buildVoteOptions(): PlaylistEntry[] {
     if (!this.activePlaylist) return [];
 
     const { entries, mode, voting } = this.activePlaylist;
+    const start = this.needsInitialSync ? (entries[this.currentIndex] ?? null) : null;
     const running = this.needsInitialSync ? null : this.runningEntry();
     this.voteStayId = running?.id ?? null;
     if (entries.length <= 1) {
@@ -1825,21 +1907,21 @@ export class PlaylistManager extends EventEmitter {
       return entries.slice();
     }
 
-    // One digit per option: with "Stay" there is room for eight others.
-    const count = Math.min(voting.optionCount, running ? 8 : 9, entries.length - 1);
-    const options: PlaylistEntry[] = [];
+    // One digit per option: with "Stay" there is room for eight others. A start entry is one of the options.
+    const count = Math.min(voting.optionCount, running ? 8 : 9, start ? entries.length : entries.length - 1);
+    const options: PlaylistEntry[] = start ? [start] : [];
 
     if (mode === "sequential") {
-      // Offer the next `count` entries after current
-      for (let i = 1; i <= count && options.length < count; i++) {
+      // Offer the entries after current, in order
+      for (let i = 1; options.length < count; i++) {
         const idx = (this.currentIndex + i) % entries.length;
         options.push(entries[idx]);
       }
     } else {
-      // Shuffle or weighted: pick `count` random distinct entries (excluding current)
+      // Shuffle or weighted: pick random distinct entries (excluding current)
       const pool = entries.filter((_, i) => i !== this.currentIndex);
       // Fisher-Yates partial shuffle
-      for (let i = 0; i < Math.min(count, pool.length); i++) {
+      for (let i = 0; i < pool.length && options.length < count; i++) {
         const j = i + Math.floor(Math.random() * (pool.length - i));
         [pool[i], pool[j]] = [pool[j], pool[i]];
         options.push(pool[i]);

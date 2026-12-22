@@ -162,16 +162,24 @@ export class FakeProcess extends EventEmitter {
     this.emit("telnetReady", this.config!.telnetPort, this.consoleHost());
   }
 
-  async stop(reason: StopReason = "manual", options: { kill?: boolean } = {}): Promise<void> {
-    if (this.status.pid === null || this.status.state === "stopped" || this.status.state === "stopping") return;
+  async stop(reason: StopReason = "manual", options: { kill?: boolean } = {}): Promise<boolean> {
+    if (this.status.pid === null || this.status.state === "stopped" || this.status.state === "stopping") {
+      return this.status.pid === null;
+    }
     this.log(`stop ${reason}`);
     this.stopReason = reason;
     this.setState("stopping");
     if (!options.kill && this.sendQuitFn && this.telnetReady) {
       await this.sendQuitFn();
-      if (this.status.pid === null) return;
+      if (this.status.pid === null) return true;
     }
     this.exit(null, options.kill ? "SIGKILL" : "SIGTERM");
+    return true;
+  }
+
+  /** As ProcessManager.waitForExit: these processes exit when stopped, so it settles at once. */
+  async waitForExit(): Promise<boolean> {
+    return this.status.pid === null;
   }
 
   adopt(target: AdoptTarget): void {

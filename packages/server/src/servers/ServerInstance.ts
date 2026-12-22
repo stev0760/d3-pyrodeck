@@ -61,6 +61,7 @@ export type GameProcess = Pick<
   | "sendQuitFn"
   | "start"
   | "stop"
+  | "waitForExit"
   | "adopt"
   | "getStatus"
   | "getLaunchConfig"
@@ -91,6 +92,12 @@ export interface InstanceTiming {
   outputFlushMs: number;
   /** Pause between the "Changing mission" chat line and the stop of a rotation. */
   rotationAnnounceMs: number;
+  /**
+   * How long a playlist restart waits for the old process to exit when its
+   * stop gave up waiting after SIGKILL, before it launches nothing and pauses
+   * the playlist.
+   */
+  exitWaitMs: number;
 }
 
 export const DEFAULT_TIMING: InstanceTiming = {
@@ -98,6 +105,7 @@ export const DEFAULT_TIMING: InstanceTiming = {
   consoleReconnectMs: 5_000,
   outputFlushMs: 100,
   rotationAnnounceMs: 1_000,
+  exitWaitMs: 60_000,
 };
 
 /** A launch the guard let through: the launch to spawn, with the ports and files held until release(). */
@@ -248,22 +256,22 @@ function optionLabel(option: PlaylistEntry, stay: boolean): string {
 /**
  * The first level of a playlist entry in the server's config (SetLevel=): its startingLevel, else level 1. A config
  * without SetLevel already starts at level 1 and is left as it is; one left at another level by an earlier entry is
- * set back to 1, or the next mission would start there.
+ * set back to 1, or the next mission would start there. True when the config was changed.
  */
 async function writeEntryLevel(
   profileManager: ServerProfileManager,
   gamePath: string,
   configFile: string,
   entry: PlaylistEntry,
-): Promise<void> {
+): Promise<boolean> {
   if (entry.startingLevel !== undefined) {
-    await profileManager.ensureConfigReference(configFile, "SetLevel", String(entry.startingLevel));
-    return;
+    return profileManager.ensureConfigReference(configFile, "SetLevel", String(entry.startingLevel));
   }
   const current = getCfgValue(parseDedicatedCfg(await fs.readFile(path.join(gamePath, configFile), "utf-8")), "SetLevel");
   if (current !== undefined && current.trim() !== "1") {
-    await profileManager.ensureConfigReference(configFile, "SetLevel", "1");
+    return profileManager.ensureConfigReference(configFile, "SetLevel", "1");
   }
+  return false;
 }
 
 /** Remove a log file Pyrodeck created for a launch that went to another file, if nothing was written to it. */
@@ -638,6 +646,10 @@ export class ServerInstance {
     if (this.process.isRunning()) {
       return { ok: false, code: 409, error: "Server is already running" };
     }
+    const exiting = this.exitPending();
+    if (exiting) {
+      return { ok: false, code: 409, error: `The server is still stopping: ${exiting}. Launch it once it has.` };
+    }
     const requested = opts.profileId ?? this.profileId ?? undefined;
     if (this.profileId !== undefined && (requested ?? null) !== this.profileId) {
       return {
@@ -799,6 +811,13 @@ export class ServerInstance {
             error: `Failed to apply playlist mission to config: ${message}`,
           };
         }
+      } else {
+        try {
+          await this.writeLaunchEntry(gamePath, configFile);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return { ok: false, code: 500, error: `Failed to apply playlist mission to config: ${message}` };
+        }
       }
 
       logConsoleWarnings(configFile, { launchOptions, allowRemoteConsole, telnetPort });
@@ -830,6 +849,9 @@ export class ServerInstance {
    * playlist rotation does. Otherwise the session is closed first and the
    * process is signalled: closing from our side keeps the console port out of
    * TIME_WAIT, so a relaunch need not wait for the port (waitForPortFree).
+   *
+   * A process still there after SIGKILL is reported: its status stays
+   * "stopping" until it exits, and nothing launches before then.
    */
   async stop(reason: StopReason, options: { kill?: boolean } = {}): Promise<LaunchResult> {
     if (!this.process.isRunning()) {
@@ -840,10 +862,67 @@ export class ServerInstance {
     if (reason !== "manual") this.dropConsoleSession();
     // A manual stop keeps the session wired so ProcessManager can try a
     // graceful `quit` first (via sendQuitFn) before escalating to SIGTERM.
-    await this.process.stop(reason, options);
+    const exited = await this.process.stop(reason, options);
     this.dropConsoleSession();
     this.broadcast("connection_state", { state: "disconnected" });
+    if (!exited) {
+      const { pid } = this.process.getStatus();
+      const message =
+        `The server process${pid !== null ? ` (PID ${pid})` : ""} has not exited after SIGKILL. ` +
+        "It shows as stopping until it does, and is not launched again before then.";
+      console.warn(`[Pyrodeck] ${message}`);
+      this.broadcast("error", { message });
+    }
     return { ok: true, status: this.process.getStatus() };
+  }
+
+  /**
+   * Why no new process may be launched yet: the last one was stopped but has
+   * not exited (a stop under way, or one that gave up waiting after SIGKILL).
+   * Null when it has exited.
+   */
+  private exitPending(): string | null {
+    const { state, pid } = this.process.getStatus();
+    if (state !== "stopping") return null;
+    return `its process${pid !== null ? ` (PID ${pid})` : ""} has not exited yet`;
+  }
+
+  /** True once the last process has exited; waits up to timing.exitWaitMs while it is still stopping. */
+  private async lastProcessExited(): Promise<boolean> {
+    if (this.exitPending() === null) return true;
+    return this.process.waitForExit(this.timing.exitWaitMs);
+  }
+
+  /** Why a playlist restart launched nothing: the old process did not exit within timing.exitWaitMs. */
+  private exitTimeoutReason(): string {
+    const { pid } = this.process.getStatus();
+    return (
+      `the previous server process${pid !== null ? ` (PID ${pid})` : ""} had not exited ` +
+      `${Math.round(this.timing.exitWaitMs / 1000)} s after its stop, so no new one was launched beside it`
+    );
+  }
+
+  /**
+   * Before a launch that is not a rotation's (a start, a relaunch): write the playlist's entry for the new process
+   * (PlaylistManager.entryForLaunch) into the config, its MissionName and first level, so the server starts where the
+   * playlist counts it from. A `$warp` into another entry of the same mission leaves the config at the earlier
+   * entry's level. Nothing is written with no playlist, or while an activation is pending. Throws when the config
+   * cannot be written.
+   */
+  private async writeLaunchEntry(gamePath: string, configFile: string): Promise<void> {
+    const entry = this.playlist.entryForLaunch();
+    if (!entry) return;
+    const profileManager = new ServerProfileManager(this.configDir, gamePath);
+    const wrote: string[] = [];
+    if (await profileManager.ensureConfigReference(configFile, "MissionName", entry.missionName)) {
+      wrote.push(`MissionName=${entry.missionName}`);
+    }
+    if (await writeEntryLevel(profileManager, gamePath, configFile, entry)) {
+      wrote.push(`SetLevel=${entry.startingLevel ?? 1}`);
+    }
+    if (wrote.length > 0) {
+      console.log(`[Playlist] Pre-launch: wrote ${wrote.join(" ")} to ${configFile} for "${entry.label}"`);
+    }
   }
 
   /**
@@ -1344,9 +1423,14 @@ export class ServerInstance {
       this.process.sendQuitFn = null;
       this.playlist.sendCommandFn = null;
       if (this.process.isRunning()) await this.process.stop("playlist");
+      const exited = await this.lastProcessExited();
 
       // The operator may have taken over (Stop/Launch) while we were stopping.
       if (this.rotationHealth.token() !== token || !this.rotationHealth.isPending()) return;
+      if (!exited) {
+        this.rotationHealth.failure(this.exitTimeoutReason(), token);
+        return;
+      }
       await this.launchForRotation(rl, token);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1499,6 +1583,14 @@ export class ServerInstance {
         return;
       }
 
+      // The stop gives up waiting after SIGKILL while a process held in
+      // uninterruptible I/O has not exited: wait for it, and never launch the
+      // next one beside it on the same ports.
+      if (!(await this.lastProcessExited())) {
+        this.pauseAfterFailedRotation(this.exitTimeoutReason(), entry.label);
+        return;
+      }
+
       let executablePath = executablePathRaw;
       if (!path.isAbsolute(executablePath)) {
         executablePath = path.join(gamePath, executablePath);
@@ -1570,6 +1662,13 @@ export class ServerInstance {
     const last = this.process.getLaunchConfig();
     if (!last) throw new Error("there is no launch to repeat");
     if (this.process.isRunning()) return;
+    try {
+      await this.writeLaunchEntry(last.gamePath, last.configFile);
+    } catch (err) {
+      throw new Error(`cannot write the playlist's entry to ${last.configFile} (${err instanceof Error ? err.message : err})`, {
+        cause: err,
+      });
+    }
 
     let logPath = last.logPath;
     if (logPath) {

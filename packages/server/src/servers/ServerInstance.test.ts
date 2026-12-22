@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import { PlaylistManager } from "../launcher/PlaylistManager.js";
 import type { ServerConnection } from "../connection/ServerConnection.js";
 import type { AdoptTarget, LaunchConfig, ProcessState, ProcessStatus, StartReason, StopReason } from "../launcher/ProcessManager.js";
 import { DEFAULT_SUPERVISOR_SETTINGS } from "../launcher/supervisorSettings.js";
+import { ServerProfileManager } from "../config/ServerProfile.js";
 import { RUN_RECORD_FILE, type ProcessFacts, type RunRecord } from "../launcher/runRecord.js";
 import { sayToAll } from "../players/playerActions.js";
 import { buildMissionFile, FURY_LEVELS } from "../gamefiles/testing/missionFile.js";
@@ -110,6 +111,8 @@ class FakeGame {
 class FakeProcess extends EventEmitter {
   sendQuitFn: (() => Promise<void>) | null = null;
   readonly launches: LaunchConfig[] = [];
+  /** The config file each launch started with, as the game reads it at its start. */
+  readonly configsAtLaunch: string[] = [];
   private status: ProcessStatus = {
     state: "stopped",
     pid: null,
@@ -127,12 +130,40 @@ class FakeProcess extends EventEmitter {
   private stopReason: StopReason = "manual";
   private consoleQuitAt = 0;
   private nextPid = 5001;
+  /** Nothing ends the process, SIGKILL included, until releaseExit() (a process held in uninterruptible I/O). */
+  exitHeld = false;
+  private heldExit: { code: number | null; signal: string | null } | null = null;
 
   constructor(
     private readonly game: FakeGame,
     private readonly bus: ServerEvents,
   ) {
     super();
+  }
+
+  /** The held process exits now, as it was first asked to. */
+  releaseExit(): void {
+    this.exitHeld = false;
+    const held = this.heldExit;
+    this.heldExit = null;
+    if (held) this.exit(held.code, held.signal);
+  }
+
+  /** As ProcessManager.waitForExit. */
+  waitForExit(timeoutMs: number): Promise<boolean> {
+    if (this.status.pid === null) return Promise.resolve(true);
+    this.game.timeline.push(`proc wait ${timeoutMs}`);
+    return new Promise((resolve) => {
+      const onExit = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.off("exit", onExit);
+        resolve(false);
+      }, timeoutMs);
+      this.once("exit", onExit);
+    });
   }
 
   getStatus(): ProcessStatus {
@@ -163,8 +194,10 @@ class FakeProcess extends EventEmitter {
   async start(config: LaunchConfig, reason: StartReason = "manual"): Promise<void> {
     if (this.isRunning()) throw new Error("Server is already running");
     this.game.timeline.push(`proc start ${reason}`);
+    if (this.status.pid !== null) throw new Error(`The server's previous process (PID ${this.status.pid}) has not exited yet`);
     await Promise.resolve();
     this.launches.push(config);
+    this.configsAtLaunch.push(readFileSync(path.join(config.gamePath, config.configFile), "utf-8"));
     this.config = config;
     this.telnetReady = false;
     this.stopReason = "manual";
@@ -199,18 +232,24 @@ class FakeProcess extends EventEmitter {
     this.emit("telnetReady", this.config!.telnetPort, this.consoleHost());
   }
 
-  async stop(reason: StopReason = "manual", options: { kill?: boolean } = {}): Promise<void> {
-    if (this.status.pid === null || this.status.state === "stopped" || this.status.state === "stopping") return;
+  /** As ProcessManager.stop, without its waits: true once the process has exited, false while it is held. */
+  async stop(reason: StopReason = "manual", options: { kill?: boolean } = {}): Promise<boolean> {
+    if (this.status.pid === null || this.status.state === "stopped" || this.status.state === "stopping") {
+      return this.status.pid === null;
+    }
     this.game.timeline.push(`proc stop ${reason}${options.kill ? " kill" : ""}`);
     this.stopReason = reason;
     this.setState("stopping");
     if (!options.kill && this.sendQuitFn && this.telnetReady) {
       await this.sendQuitFn();
-      if (this.status.pid === null) return;
+      if (this.status.pid === null) return true;
     }
-    const signal = options.kill ? "SIGKILL" : "SIGTERM";
-    this.game.timeline.push(`proc ${signal}`);
-    this.exit(null, signal);
+    for (const signal of options.kill ? ["SIGKILL"] : ["SIGTERM", "SIGKILL"]) {
+      this.game.timeline.push(`proc ${signal}`);
+      this.exit(null, signal);
+      if (this.status.pid === null) return true;
+    }
+    return false;
   }
 
   adopt(target: AdoptTarget): void {
@@ -250,6 +289,10 @@ class FakeProcess extends EventEmitter {
   exit(code: number | null, signal: string | null): void {
     const pid = this.status.pid;
     if (pid === null) return;
+    if (this.exitHeld) {
+      this.heldExit ??= { code, signal };
+      return;
+    }
     const profileId = this.status.activeProfileId ?? NO_PROFILE_ID;
     this.status = { ...this.status, pid: null, exitCode: code, exitSignal: signal, stoppedAt: new Date() };
     const reason = this.stopReason;
@@ -789,6 +832,141 @@ describe("ServerInstance: playlist rotation", () => {
   });
 });
 
+describe("ServerInstance: a process that outlives SIGKILL", () => {
+  const STILL_STOPPING = "The server is still stopping: its process (PID 5001) has not exited yet. Launch it once it has.";
+
+  /** Run a rotation to Beta whose old process does not exit, up to the start of its wait for the exit. */
+  async function rotateOntoHeldProcess(h: Harness): Promise<void> {
+    await activatePlaylist(h, 0);
+    await launchAndLogIn(h);
+    h.game.process.exitHeld = true;
+    missionOver(h);
+    await settle(() => h.game.sent.includes(sayToAll("Changing mission to Beta")), "the rotation's announcement");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(() => h.timeline.includes("proc wait 60000"), "the wait for the old process");
+    expect(h.game.process.getStatus()).toMatchObject({ state: "stopping", pid: 5001 });
+    const expected = ["proc stop playlist", "console quit", "proc SIGTERM", "proc SIGKILL", "proc wait 60000"];
+    expect(inOrder(h.timeline, expected)).toEqual(expected);
+  }
+
+  it("a rotation launches nothing beside the old process and pauses the playlist when it has not exited 60 s on", async () => {
+    const h = await setUp();
+    await rotateOntoHeldProcess(h);
+
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(h.server.playlist.getStatus().status).toBe("restarting");
+    await vi.advanceTimersByTimeAsync(1);
+    await settle(() => h.server.playlist.getStatus().status === "paused", "the pause");
+
+    const reason =
+      "the previous server process (PID 5001) had not exited 60 s after its stop, so no new one was launched beside it";
+    expect(h.server.playlist.getStatus().pausedReason).toBe(`The restart into "Beta" failed: ${reason}.`);
+    expect(h.broadcasts.some((b) => b.type === "error" && String(b.payload.message).startsWith("Playlist paused:"))).toBe(true);
+    expect(h.timeline.filter((e) => e.startsWith("proc start"))).toEqual(["proc start manual"]);
+    expect(h.game.process.getStatus().state).toBe("stopping");
+    // The next mission is in the config, as for any restart that failed.
+    expect(await missionName(h)).toBe("beta.mn3");
+
+    // Nobody launches it while the old process lives.
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toEqual({ ok: false, code: 409, error: STILL_STOPPING });
+    expect(h.timeline.filter((e) => e.startsWith("proc start"))).toEqual(["proc start manual"]);
+
+    // It exits: the rotation's stop is complete, the server stays down until launched.
+    h.game.process.releaseExit();
+    expect(h.game.process.getStatus()).toMatchObject({ state: "stopped", pid: null, stopReason: "playlist" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.game.process.launches).toHaveLength(1);
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toMatchObject({ ok: true });
+    expect(h.game.process.launches).toHaveLength(2);
+  });
+
+  it("a rotation waits for the old process and launches the next mission once it has exited", async () => {
+    const h = await setUp();
+    await rotateOntoHeldProcess(h);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.timeline.filter((e) => e.startsWith("proc start"))).toEqual(["proc start manual"]);
+    h.game.process.releaseExit();
+    await settle(() => h.broadcasts.some((b) => b.type === "playlist_rotate"), "the relaunch");
+
+    const expected = ["proc SIGKILL", "proc wait 60000", "ws process_state stopped", "bus server.stopped playlist", "proc start playlist"];
+    expect(inOrder(h.timeline, expected)).toEqual(expected);
+    expect(h.game.process.launches).toHaveLength(2);
+    h.game.process.consoleUp();
+    await settle(() => h.server.playlist.getStatus().status === "active", "the healthy restart");
+    expect(h.server.playlistStatusPayload()).toMatchObject({ status: "active", currentIndex: 1 });
+  });
+
+  it("a rotation's retry launches nothing beside a process that will not exit, and the playlist pauses", async () => {
+    const h = await setUp();
+    await activatePlaylist(h, 0);
+    await launchAndLogIn(h);
+    missionOver(h);
+    await settle(() => h.game.sent.includes(sayToAll("Changing mission to Beta")), "the rotation");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(() => h.broadcasts.some((b) => b.type === "playlist_rotate"), "the relaunch");
+    const pid = h.game.process.getStatus().pid;
+
+    // The restarted server never answers its console, and its kill does not end it.
+    h.game.process.exitHeld = true;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(() => h.timeline.includes("proc wait 60000"), "the retry's wait for the old process");
+    expect(h.game.process.getStatus()).toMatchObject({ state: "stopping", pid });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle(() => h.server.playlist.getStatus().status === "paused", "the pause");
+
+    expect(h.server.playlist.getStatus().pausedReason).toBe(
+      `The restart into "Beta" failed: the previous server process (PID ${pid}) had not exited 60 s after its stop, so no new one was launched beside it.`,
+    );
+    expect(h.timeline.filter((e) => e.startsWith("proc start"))).toEqual(["proc start manual", "proc start playlist"]);
+  });
+
+  it("a stop by hand says so, shows the server stopping and refuses a launch until the process exits", async () => {
+    const h = await setUp();
+    await launchAndLogIn(h);
+    h.game.process.exitHeld = true;
+
+    const result = await h.server.stop("manual");
+
+    expect(result).toMatchObject({ ok: true, status: { state: "stopping", pid: 5001 } });
+    const message =
+      "The server process (PID 5001) has not exited after SIGKILL. It shows as stopping until it does, and is not launched again before then.";
+    expect(h.broadcasts.filter((b) => b.type === "error").map((b) => b.payload.message)).toEqual([message]);
+    expect(h.logs).toContain(`[Pyrodeck] ${message}`);
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toEqual({ ok: false, code: 409, error: STILL_STOPPING });
+    expect(h.timeline.filter((e) => e.startsWith("proc start"))).toEqual(["proc start manual"]);
+
+    h.game.process.releaseExit();
+    expect(h.game.process.getStatus()).toMatchObject({ state: "stopped", stopReason: "manual" });
+    expect(h.timeline).toContain("bus server.stopped manual");
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.game.process.launches).toHaveLength(1);
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toMatchObject({ ok: true });
+    expect(h.game.process.launches).toHaveLength(2);
+  });
+
+  it("the supervisor relaunches a hung server only once its kill has ended it", async () => {
+    const h = await setUp();
+    await launchAndLogIn(h);
+    h.game.hung = true;
+    h.game.process.exitHeld = true;
+    await vi.advanceTimersByTimeAsync(121_000);
+    await settle(() => h.timeline.includes("proc SIGKILL"), "the kill");
+    expect(h.game.process.getStatus().state).toBe("stopping");
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.server.supervisor.snapshot().pendingRelaunch).toBeNull();
+    expect(h.game.process.launches).toHaveLength(1);
+
+    h.game.hung = false;
+    h.game.process.releaseExit();
+    expect(h.server.supervisor.snapshot().pendingRelaunch).toMatchObject({ cause: "hang" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(() => h.game.process.launches.length === 2, "the relaunch");
+    expect(h.timeline.filter((e) => e.startsWith("proc start"))).toEqual(["proc start manual", "proc start relaunch"]);
+  });
+});
+
 describe("ServerInstance: playlist levels", () => {
   async function cfgValue(h: Harness, key: string): Promise<string | undefined> {
     const cfg = await fs.readFile(path.join(h.gamePath, "ctf.cfg"), "utf-8");
@@ -853,6 +1031,183 @@ describe("ServerInstance: playlist levels", () => {
     await activatePlaylist(h, 0);
     await launchAndLogIn(h);
     expect(await cfgValue(h, "SetLevel")).toBeUndefined();
+  });
+
+  /** A value of the config a launch started with. */
+  const launchedWith = (h: Harness, launch: number, key: string) =>
+    new RegExp(`^${key}=(.*)$`, "m").exec(h.game.process.configsAtLaunch[launch] ?? "")?.[1];
+
+  const LEVEL_ENDED = "Ending level.2000-01-01 00:00:00.000 DEBUG [1] [MultiSendLevelEnded@3587] Sending level ended!\n";
+
+  /**
+   * Launched into `first`'s first level, then moved to `second` (same mission) by a `$warp`, no restart: the config
+   * still holds `first`'s level. `firstFile` is the level `first` ends on; `afterFile` the one the server loads next;
+   * `targetFile` the one the warp opens.
+   */
+  async function switched(
+    h: Harness,
+    first: Omit<PlaylistEntry, "id">,
+    second: Omit<PlaylistEntry, "id">,
+    levels: { firstFile: string; afterFile: string; targetFile: string },
+  ): Promise<void> {
+    h.game.humans = ["Pilot42"];
+    await furyPlaylist(h, [first, second], 30);
+    await launchAndLogIn(h);
+    await h.playlist.levelsLoaded();
+    h.game.process.print(`Opening level '${levels.firstFile}'...\n`);
+    h.game.process.print(LEVEL_ENDED);
+    expect(h.playlist.getStatus()).toMatchObject({ status: "switching", switchEntry: { label: second.label } });
+    h.game.process.print(`Opening level '${levels.afterFile}'...\n`);
+    await vi.advanceTimersByTimeAsync(3_000);
+    h.game.process.print("Ending level.\n");
+    h.game.process.print(`Opening level '${levels.targetFile}'...\n`);
+    expect(h.playlist.getStatus()).toMatchObject({ status: "active", runningEntry: { label: second.label } });
+    expect(h.game.process.launches).toHaveLength(1);
+  }
+
+  const FURY_L1 = { label: "Fury L1", missionName: "fury.mn3", startingLevel: 1, endLevel: 1 };
+  const FURY_L3_5 = { label: "Fury L3-5", missionName: "fury.mn3", startingLevel: 3, endLevel: 5 };
+  const TO_L3 = { firstFile: "TheCore.d3l", afterFile: "HalfPipe.d3l", targetFile: "InfernalBolt.d3l" };
+
+  it("a start by hand after a switch launches the running entry's first level, not the earlier entry's", async () => {
+    const h = await setUp();
+    await switched(h, FURY_L1, FURY_L3_5, TO_L3);
+    expect(await cfgValue(h, "SetLevel")).toBe("1");
+
+    await h.server.stop("manual");
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toMatchObject({ ok: true });
+
+    expect(launchedWith(h, 1, "SetLevel")).toBe("3");
+    expect(launchedWith(h, 1, "MissionName")).toBe("fury.mn3");
+    expect(h.logs).toContain('[Playlist] Pre-launch: wrote SetLevel=3 to ctf.cfg for "Fury L3-5"');
+    // The playlist counts the levels from the one the server starts on.
+    h.game.process.print("Opening level 'InfernalBolt.d3l'...\n");
+    expect(h.playlist.getStatus()).toMatchObject({ runningEntry: { label: "Fury L3-5" }, levelNumber: 3 });
+  });
+
+  it("a crash relaunch after a switch launches the running entry's first level", async () => {
+    const h = await setUp();
+    await switched(h, FURY_L1, FURY_L3_5, TO_L3);
+
+    h.game.process.exit(null, "SIGSEGV");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(() => h.game.process.launches.length === 2, "the relaunch");
+
+    expect(h.timeline).toContain("bus server.started relaunch");
+    expect(launchedWith(h, 1, "SetLevel")).toBe("3");
+  });
+
+  it("a launch after a switch into an entry without a first level sets SetLevel back to 1", async () => {
+    const h = await setUp();
+    await switched(
+      h,
+      { label: "Fury L3", missionName: "fury.mn3", startingLevel: 3, endLevel: 3 },
+      { label: "Fury", missionName: "fury.mn3" },
+      { firstFile: "InfernalBolt.d3l", afterFile: "Insomniac.d3l", targetFile: "TheCore.d3l" },
+    );
+    expect(await cfgValue(h, "SetLevel")).toBe("3");
+
+    await h.server.stop("manual");
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toMatchObject({ ok: true });
+
+    expect(launchedWith(h, 1, "SetLevel")).toBe("1");
+  });
+
+  it("a launch whose config already holds the entry writes nothing and says nothing", async () => {
+    const h = await setUp();
+    await furyPlaylist(h, [FURY_L1, FURY_L3_5]);
+    await launchAndLogIn(h);
+    const before = await fs.readFile(path.join(h.gamePath, "ctf.cfg"), "utf-8");
+    const logged = h.logs.length;
+
+    await h.server.stop("manual");
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toMatchObject({ ok: true });
+
+    expect(h.game.process.configsAtLaunch[1]).toBe(before);
+    expect(h.logs.slice(logged).filter((l) => l.includes("Pre-launch"))).toEqual([]);
+  });
+
+  it("a start by hand whose config cannot be written launches nothing", async () => {
+    const h = await setUp();
+    await switched(h, FURY_L1, FURY_L3_5, TO_L3);
+    await h.server.stop("manual");
+    vi.spyOn(ServerProfileManager.prototype, "ensureConfigReference").mockRejectedValueOnce(new Error("disk full"));
+
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toEqual({
+      ok: false,
+      code: 500,
+      error: "Failed to apply playlist mission to config: disk full",
+    });
+    expect(h.game.process.launches).toHaveLength(1);
+  });
+
+  it("a relaunch whose config cannot be written launches nothing, says so and tries again", async () => {
+    const h = await setUp();
+    await switched(h, FURY_L1, FURY_L3_5, TO_L3);
+    vi.spyOn(ServerProfileManager.prototype, "ensureConfigReference").mockRejectedValueOnce(new Error("disk full"));
+
+    h.game.process.exit(null, "SIGSEGV");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(
+      () => h.broadcasts.some((b) => String(b.payload.message).startsWith("Relaunch failed:")),
+      "the failed relaunch",
+    );
+    expect(h.broadcasts.map((b) => b.payload.message)).toContain(
+      "Relaunch failed: cannot write the playlist's entry to ctf.cfg (disk full)",
+    );
+    expect(h.game.process.launches).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await settle(() => h.game.process.launches.length === 2, "the next relaunch");
+    expect(launchedWith(h, 1, "SetLevel")).toBe("3");
+  });
+
+  it("a crash relaunch while an activation is pending leaves the config alone", async () => {
+    const h = await setUp();
+    await launchAndLogIn(h);
+    await activatePlaylist(h, 0, ["Beta", "Gamma"]); // the next level end loads Beta
+    const before = await fs.readFile(path.join(h.gamePath, "ctf.cfg"), "utf-8");
+
+    h.game.process.exit(null, "SIGSEGV");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(() => h.game.process.launches.length === 2, "the relaunch");
+
+    expect(h.game.process.configsAtLaunch[1]).toBe(before);
+    expect(launchedWith(h, 1, "MissionName")).toBe("alpha.mn3");
+    expect(h.logs.filter((l) => l.includes("Pre-launch"))).toEqual([]);
+  });
+
+  it("with no playlist, a start and a relaunch leave the config alone", async () => {
+    const h = await setUp();
+    const cfg = CFG.replace("MissionName=alpha.mn3", "MissionName=alpha.mn3\nSetLevel=3");
+    await fs.writeFile(path.join(h.gamePath, "ctf.cfg"), cfg);
+    await launchAndLogIn(h);
+    await h.server.stop("manual");
+    expect(await h.server.start({ profileId: PROFILE_ID, reason: "manual" })).toMatchObject({ ok: true });
+    h.game.process.consoleUp();
+    await loggedIn(h, 2);
+    h.game.process.exit(null, "SIGSEGV");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(() => h.game.process.launches.length === 3, "the relaunch");
+
+    expect(h.game.process.configsAtLaunch).toEqual([cfg, cfg, cfg]);
+  });
+
+  it("a rotation's restart writes the config once, as before", async () => {
+    const h = await setUp();
+    await activatePlaylist(h, 0);
+    await launchAndLogIn(h);
+    const writes = vi.spyOn(ServerProfileManager.prototype, "ensureConfigReference");
+    const logged = h.logs.length;
+
+    missionOver(h);
+    await settle(() => h.game.sent.includes(sayToAll("Changing mission to Beta")), "the rotation");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(() => h.broadcasts.some((b) => b.type === "playlist_rotate"), "the relaunch");
+
+    expect(writes.mock.calls.filter(([, key]) => key === "MissionName")).toEqual([["ctf.cfg", "MissionName", "beta.mn3"]]);
+    expect(launchedWith(h, 1, "MissionName")).toBe("beta.mn3");
+    expect(h.logs.slice(logged).filter((l) => l.includes("Pre-launch"))).toEqual([]);
   });
 
   it("a CTF hold: the countdown starts once $players lists the human back in the level, with no join line", async () => {
